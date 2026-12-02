@@ -49,6 +49,10 @@ except Exception:
 # ---------------------------------------------------------------- settings
 APP_NAME = "RPi400 Task Manager"
 VERSION = "1.0"
+GITHUB_REPO = "CharlesPhillips3/Pi-Task-Manager-HotSpot"
+GITHUB_PAGE = f"https://github.com/{GITHUB_REPO}/tree/main/rpi400-taskmgr"
+REMOTE_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi400-taskmgr/VERSION"
+INSTALL_CMD = f"curl -fsSL https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi400-taskmgr/get.sh | sudo bash"
 HELPER = "/usr/local/bin/rpi400-helper"
 LAUNCHER = "/usr/local/bin/rpi400-taskmgr"
 AP_CON = "RPI400-OPEN"            # NetworkManager's name for the hotspot profile (never changes)
@@ -114,6 +118,42 @@ def run(cmd, timeout=8):
         return 124, f"{cmd[0]}: timed out"
     except Exception as e:  # noqa
         return 1, str(e)
+
+
+def installed_version():
+    """The version that's installed (the VERSION file the installer copies next to the app)."""
+    for f in ("/opt/rpi400-taskmgr/VERSION", os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")):
+        try:
+            with open(f) as fh:
+                v = fh.read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    return VERSION
+
+
+def version_key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
+
+
+def remote_version():
+    """(version, None) from GitHub, or (None, a plain-English reason)."""
+    try:
+        req = urllib.request.Request(REMOTE_VERSION_URL, headers={"Cache-Control": "no-cache",
+                                                                  "User-Agent": "rpi400-taskmgr"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            v = r.read(64).decode("ascii", "replace").strip()
+        if not re.fullmatch(r"[\d.]+", v):
+            return None, "GitHub sent back something that isn't a version number."
+        return v, None
+    except Exception as e:  # noqa
+        msg = str(e)
+        if "not yet valid" in msg or "certificate has expired" in msg or "CERTIFICATE_VERIFY_FAILED" in msg:
+            return None, ("GitHub's security certificate didn't check out, which almost always means the Pi's "
+                          f"date is wrong (it thinks it's {time.strftime('%b %d, %Y')}). Press Update everything, "
+                          "which sets the clock first, or run:  sudo timedatectl set-ntp true")
+        return None, f"Couldn't reach GitHub. Is the Pi online (not just on its own hotspot)?\n\n({msg})"
 
 
 def run_helper(*args, timeout=120):
@@ -1186,14 +1226,15 @@ class BtPairDialog(tk.Toplevel):
 class UpdateWindow(tk.Toplevel):
     """Shows an update's progress live. Closing it doesn't stop the update."""
 
-    def __init__(self, app):
+    def __init__(self, app, app_only=False):
         super().__init__(app)
-        self.app = app
-        self.title("Update everything")
+        self.app, self.app_only = app, app_only
+        heading_text = "🔄  Update RPi400 Task Manager" if app_only else "⬆  Update everything"
+        self.title(heading_text.split("  ", 1)[1])
         self.configure(bg=C["panel"])
         self.geometry("720x520")
         self.transient(app)
-        tk.Label(self, text="⬆  Update everything", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+        tk.Label(self, text=heading_text, bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
             anchor="w", padx=16, pady=(16, 2))
         self.status = tk.Label(self, text="Starting…", bg=C["panel"], fg=C["amber"], font=FONT_B, anchor="w",
                                justify="left", wraplength=680)
@@ -1233,9 +1274,14 @@ class UpdateWindow(tk.Toplevel):
             now = steps[-1][3:] if steps else "Starting…"
             self.status.config(text=f"{now}   ·   {fmt_dur(time.time() - t0)} so far", fg=C["amber"])
         elif st == "done":
-            self.status.config(text="✔ Everything is up to date." + (" Restart the Pi to finish." if rb else ""),
-                               fg=C["green"])
-            if rb and not self.reboot_btn.winfo_ismapped():
+            last = [l for l in log.splitlines() if l.startswith("== ")]
+            msg = last[-1][3:] if (self.app_only and last) else "Everything is up to date."
+            if self.app_only and rb:
+                msg += " Close and reopen the Task Manager to use it."
+            elif rb:
+                msg += " Restart the Pi to finish."
+            self.status.config(text="✔ " + msg, fg=C["green"])
+            if rb and not self.app_only and not self.reboot_btn.winfo_ismapped():
                 self.reboot_btn.pack(side="right", padx=(0, 8))
         elif st == "failed":
             last = [l for l in log.splitlines() if l.startswith("== ")]
@@ -2179,6 +2225,14 @@ class App(tk.Tk):
         self.t_update = tk.Label(m, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w", justify="left",
                                  wraplength=300)
         self.t_update.pack(fill="x", padx=10, pady=(4, 8))
+        vrow = tk.Frame(m, bg=C["panel"])
+        vrow.pack(fill="x", padx=10)
+        ttk.Button(vrow, text="🔄  Check for app update", command=self.act_app_update).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(vrow, text="🔗  Install link", command=self.act_install_link).pack(side="left", padx=(6, 0))
+        self.t_version = tk.Label(m, text=f"This app: version {installed_version()}", bg=C["panel"], fg=C["dim"],
+                                  font=FONT_S, anchor="w", justify="left", wraplength=300)
+        self.t_version.pack(fill="x", padx=10, pady=(4, 8))
 
         b = box("Bluetooth", 0, 1)
         ttk.Button(b, text="🛟  Rescue Bluetooth   (Ctrl+B)", style="Accent.TButton",
@@ -2913,6 +2967,81 @@ class App(tk.Tk):
         else:
             UpdateWindow(self)
 
+    def act_app_update(self):
+        """Check GitHub for a newer Task Manager; install just that if there is one."""
+        for w in self.winfo_children():
+            if isinstance(w, UpdateWindow):
+                w.deiconify(); w.lift(); w.focus_force()
+                return
+        if update_state()[0] == "running":
+            UpdateWindow(self)
+            return
+        have = installed_version()
+        self.t_version.config(text=f"This app: version {have}  ·  checking GitHub…", fg=C["amber"])
+
+        def work():
+            new, err = remote_version()
+            self.after(0, lambda: shown(new, err))
+
+        def shown(new, err):
+            if err:
+                self.t_version.config(text=f"This app: version {have}  ·  couldn't check", fg=C["red"])
+                messagebox.showwarning(APP_NAME, err, parent=self)
+                return
+            if version_key(new) <= version_key(have):
+                self.t_version.config(text=f"This app: version {have}  ·  newest ✔", fg=C["green"])
+                messagebox.showinfo(APP_NAME, f"You have the newest version ({have}).", parent=self)
+                return
+            self.t_version.config(text=f"This app: version {have}  ·  version {new} is available", fg=C["amber"])
+            if not messagebox.askyesno(APP_NAME, f"Version {new} of the {APP_NAME} is on GitHub.\n"
+                                                 f"This Pi has version {have}.\n\n"
+                                                 "Install it now? It takes about a minute and keeps your settings. "
+                                                 "Only the Task Manager is updated, not the rest of the Pi.",
+                                       parent=self):
+                return
+
+            def started(rc):
+                if rc == 0:
+                    UpdateWindow(self, app_only=True)
+            self.run_action(f"Install Task Manager {new}", lambda: run_helper("update", "start", "app", timeout=30),
+                            on_done=started)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def act_install_link(self):
+        """Show the one-line install command (for another Pi) and the GitHub page."""
+        w = tk.Toplevel(self)
+        w.title("Install link")
+        w.configure(bg=C["panel"])
+        w.transient(self)
+        w.resizable(False, False)
+        tk.Label(w, text="🔗  Install on another Pi", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+            anchor="w", padx=16, pady=(16, 4))
+        tk.Label(w, text="On a Raspberry Pi 400 or Pi 4, open a Terminal, paste this line and press Enter. "
+                         "It downloads the newest version from GitHub and installs it. Then restart the Pi.",
+                 bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=560).pack(anchor="w", padx=16)
+        e = tk.Entry(w, font=("DejaVu Sans Mono", 9), width=78, relief="flat", bg=C["bg"], fg=C["fg"],
+                     readonlybackground=C["bg"], insertbackground=C["fg"])
+        e.insert(0, INSTALL_CMD)
+        e.config(state="readonly")
+        e.pack(fill="x", padx=16, pady=10, ipady=6)
+        row = tk.Frame(w, bg=C["panel"])
+        row.pack(fill="x", padx=16, pady=(0, 14))
+        info = tk.Label(row, text="", bg=C["panel"], fg=C["green"], font=FONT_S)
+
+        def copy(text, what):
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            info.config(text=f"✔ {what} copied")
+        ttk.Button(row, text="📋  Copy install command", style="Accent.TButton",
+                   command=lambda: copy(INSTALL_CMD, "Install command")).pack(side="left")
+        ttk.Button(row, text="Copy page link", command=lambda: copy(GITHUB_PAGE, "Page link")).pack(side="left", padx=6)
+        ttk.Button(row, text="Open GitHub page", command=lambda: webbrowser.open(GITHUB_PAGE)).pack(side="left")
+        info.pack(side="left", padx=8)
+        ttk.Button(row, text="Esc  Close", command=w.destroy).pack(side="right")
+        w.bind("<Escape>", lambda ev: w.destroy())
+        w.after(150, lambda: w.winfo_exists() and w.focus_force())
+
     def act_vnc(self):
         self.run_action("Turn on VNC", lambda: run_helper("vnc-enable"))
 
@@ -3317,7 +3446,7 @@ def listen_for_second_copy(app):
 
 def main():
     if "--version" in sys.argv:
-        print(f"{APP_NAME} {VERSION}")
+        print(f"{APP_NAME} {installed_version()}")
         return
     if "--pair" in sys.argv:
         pair_window()

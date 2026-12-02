@@ -33,14 +33,21 @@ Use one edition per Pi. **Update everything** removes any other edition it finds
 
 ## Install
 
-Copy the folder for your Pi onto it, open a terminal in that folder, and run:
+**RPi400 / Pi 4, one line:** open a Terminal on the Pi and run
+
+```
+curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
+sudo reboot
+```
+
+Any edition, by hand: copy the folder for your Pi onto it, open a terminal in that folder, and run:
 
 ```
 sudo bash install.sh
 sudo reboot
 ```
 
-To update later, press **Update everything** in the Tools tab. It installs a newer version from this repository when there is one. To install by hand instead, copy the newer folder over and run `sudo bash install.sh` again; your settings are kept.
+To update later, press **Update everything** in the Tools tab. It installs a newer version from this repository when there is one. On the RPi400 edition, **🔄 Check for app update** updates just the Task Manager. To install by hand instead, copy the newer folder over and run `sudo bash install.sh` again; your settings are kept.
 
 Each folder has its own README and an illustrated `User Manual.pdf`. To remove everything, run `sudo bash uninstall.sh`.
 

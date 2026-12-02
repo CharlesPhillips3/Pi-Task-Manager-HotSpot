@@ -6,7 +6,16 @@ A Windows-style Task Manager for the Raspberry Pi 400 (Raspberry Pi OS Bookworm 
 
 ## Install
 
-Copy this folder to the Pi, open a terminal in it, and run:
+**One line (easiest).** Open a Terminal on the Pi, paste this and press Enter:
+
+```
+curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
+sudo reboot
+```
+
+It downloads the newest version from this repo, fixes the Pi's clock first if it's wrong, and runs the installer. Install options work the same way, e.g. `... | sudo SKIP_AI=1 bash`. The same line also updates an existing install. Inside the app, **Tools → 🔗 Install link** shows this line with a Copy button, for setting up another Pi.
+
+**Or by hand.** Copy this folder to the Pi, open a terminal in it, and run:
 
 ```
 sudo bash install.sh
@@ -116,7 +125,9 @@ If the hotspot is running, switching restarts it and connected devices rejoin af
 
 **Security.** The hotspot password is shared with everyone you hand it to, and anyone on the hotspot can reach VNC. VNC still asks for your Pi username and password, so keep that password a strong one. Only devices signed in to your own Tailscale account can reach the Pi over Tailscale.
 
-**Update everything (Ctrl+U).** One button in the Tools tab brings the whole Pi up to date: Raspberry Pi OS and every installed program (Tailscale included), the firmware, the local AI engine, **The Shelf** (newest version from GitHub; your pictures, music, notes and other files are kept, and it restarts) and this Task Manager itself (only if GitHub has a newer version). It also puts the newest Task Manager downloads in The Shelf's Programs section and deletes older copies there. It also removes old kernels and leftover packages, and any other edition of the Task Manager on the same Pi, so there's only one. A window shows each step live; closing it doesn't stop the update. It needs internet and takes 5–30 minutes, then asks you to restart if needed. From a terminal: `sudo rpi400-helper update start` (progress in `/var/log/rpi400-update.log`).
+**Update everything (Ctrl+U).** One button in the Tools tab brings the whole Pi up to date: Raspberry Pi OS and every installed program (Tailscale included), the firmware, the local AI engine, **The Shelf** (newest version from GitHub; your pictures, music, notes and other files are kept, and it restarts) and this Task Manager itself (only if GitHub has a newer version). It also puts the newest Task Manager downloads in The Shelf's Programs section and deletes older copies there. It also removes old kernels and leftover packages, and any other edition of the Task Manager on the same Pi, so there's only one. A window shows each step live; closing it doesn't stop the update. It needs internet and takes 5–30 minutes, then asks you to restart if needed. From a terminal: `sudo rpi400-helper update start` (progress in `/var/log/rpi400-update.log`). Before anything else it checks the Pi's date and time and fixes it if it's wrong (the Pi has no clock battery, and a wrong date makes every download fail with *"Not live until …"* or *"is not signed"*). It tries the normal time servers first, then a web server's clock, which still works on networks that block time servers.
+
+**Check for app update.** Under Update everything, the Tools tab shows the installed version. **🔄 Check for app update** asks GitHub for the newest version and, if there's a newer one, installs just the Task Manager (about a minute, settings kept, nothing else on the Pi is touched). From a terminal: `sudo rpi400-helper update start app`.
 
 **Your username** is shown in the top bar (👤), next to the Pi's address.
 

@@ -553,29 +553,32 @@ update)   # update start | run USER | status — update everything on the Pi
     UPD_LOG="${RPI400_UPDATE_LOG:-/var/log/rpi400-update.log}"      # readable by the app, so it can show progress
     UPD_STATE="${RPI400_UPDATE_STATE:-/run/rpi400-update.state}"    # running|done|failed  start-time  end-time  reboot(0/1)
     EDITION=rpi400
-    TM_REPO="${RPI400_TM_REPO:-https://github.com/hardwaremack-prog/rpi-task-manager/archive/HEAD.tar.gz}"
+    TM_REPO="${RPI400_TM_REPO:-https://github.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/archive/HEAD.tar.gz}"
     SHELF_REPO="${RPI400_SHELF_REPO:-https://github.com/hardwaremack-prog/the-shelf/archive/HEAD.tar.gz}"
     upd_running() { read -r st _ 2>/dev/null < "$UPD_STATE" && [ "$st" = running ] && pgrep -f "rpi400-helper update run" >/dev/null; }
     case "${2:-status}" in
     start)
         if upd_running; then echo "An update is already running."; exit 0; fi
         who="${SUDO_USER:-$(getent passwd 1000 | cut -d: -f1)}"
+        mode=all; [ "${3:-}" = app ] && mode=app   # "update start app" = only this Task Manager
         echo "running $(date +%s) 0 0" > "$UPD_STATE"; chmod 644 "$UPD_STATE"
         : > "$UPD_LOG"; chmod 644 "$UPD_LOG"
         # Runs apart from the app, so closing the app (or the web page restarting) can't interrupt it
         if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then
             systemctl reset-failed rpi400-update.service >/dev/null 2>&1
-            if ! systemd-run --unit=rpi400-update --collect --quiet "$0" update run "$who" >/dev/null 2>&1; then
-                setsid nohup "$0" update run "$who" >/dev/null 2>&1 < /dev/null &
+            if ! systemd-run --unit=rpi400-update --collect --quiet "$0" update run "$who" "$mode" >/dev/null 2>&1; then
+                setsid nohup "$0" update run "$who" "$mode" >/dev/null 2>&1 < /dev/null &
             fi
         else
-            setsid nohup "$0" update run "$who" >/dev/null 2>&1 < /dev/null &
+            setsid nohup "$0" update run "$who" "$mode" >/dev/null 2>&1 < /dev/null &
         fi
+        [ "$mode" = app ] && { echo "Checking GitHub for a newer RPi400 Task Manager…"; exit 0; }
         echo "Update started. It can take 5 to 30 minutes. Keep the Pi powered on."
         ;;
     run)
         exec >>"$UPD_LOG" 2>&1
         who="${3:-$(getent passwd 1000 | cut -d: -f1)}"
+        mode="${4:-all}"
         home="$(getent passwd "$who" | cut -d: -f6)"
         start=$(read -r _ t _ 2>/dev/null < "$UPD_STATE"; echo "${t:-$(date +%s)}")
         tmp=$(mktemp -d /tmp/rpi400-update.XXXXXX)
@@ -595,15 +598,53 @@ update)   # update start | run USER | status — update everything on the Pi
         fetch() {   # fetch URL DIR — download a GitHub project and unpack it into DIR
             mkdir -p "$2" && curl -fsSL --retry 2 --max-time 300 "$1" | tar -xz -C "$2" --strip-components=1
         }
-        echo "== Update started $(date '+%A %B %d, %Y at %I:%M %p') for user $who"
+        clock_fix() {   # The Pi has no clock battery: if its date is wrong, apt and GitHub refuse to work
+            local web now diff i
+            if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+                timedatectl set-ntp true >/dev/null 2>&1
+                systemctl restart systemd-timesyncd >/dev/null 2>&1
+                for i in $(seq 1 15); do
+                    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && break
+                    sleep 1
+                done
+            fi
+            # Check against a web server's clock too: works even where time servers are blocked (work networks).
+            # Plain http on purpose, since https itself fails while the date is wrong.
+            web=$(curl -fsI --max-time 10 http://deb.debian.org/debian/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+            web=$(date -d "$web" +%s 2>/dev/null) || { echo "   (couldn't double-check the clock)"; return 0; }
+            now=$(date +%s); diff=$(( web - now )); diff=${diff#-}
+            if [ "$diff" -gt 300 ]; then
+                echo "   The Pi's clock was wrong: $(date '+%b %d, %Y %I:%M %p')"
+                date -s "@$web" >/dev/null && echo "   Set it to:              $(date '+%b %d, %Y %I:%M %p')"
+                command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
+            else
+                echo "   Clock is right: $(date '+%b %d, %Y %I:%M %p')"
+            fi
+        }
+        if [ "$mode" = app ]; then
+            echo "== Checking for a newer RPi400 Task Manager $(date '+%A %B %d, %Y at %I:%M %p')"
+        else
+            echo "== Update started $(date '+%A %B %d, %Y at %I:%M %p') for user $who"
+        fi
         if ! timeout 15 getent hosts deb.debian.org archive.raspberrypi.com github.com >/dev/null 2>&1; then
             finish failed "No internet, so nothing was updated. Connect the Pi to a network with internet (not its own hotspot) and try again."
         fi
+        echo "-- Checking the Pi's date and time"
+        clock_fix
         export DEBIAN_FRONTEND=noninteractive
         APT=(apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
+        if [ "$mode" != app ]; then
         echo; echo "== 1/6 Checking for new system software"
-        "${APT[@]}" update || finish failed "Couldn't check for updates (see the messages above)."
+        "${APT[@]}" update > "$tmp/apt-update.log" 2>&1; rc=$?
+        cat "$tmp/apt-update.log"
+        if [ "$rc" != 0 ] || grep -q "Not live until\|is not signed" "$tmp/apt-update.log"; then
+            if grep -q "Not live until" "$tmp/apt-update.log"; then
+                echo "   The software lists look newer than the Pi's clock. Fixing the clock and trying again…"
+                clock_fix
+            fi
+            "${APT[@]}" update || finish failed "Couldn't check for updates (see the messages above). If they say \"Not live until\", the Pi's date is wrong: run  sudo date -s 'YYYY-MM-DD HH:MM'  and try again."
+        fi
         echo; echo "== 2/6 Installing system updates"
         n=$(apt-get -s full-upgrade 2>/dev/null | grep -c '^Inst ')
         echo "$n package(s) to update"
@@ -677,6 +718,8 @@ update)   # update start | run USER | status — update everything on the Pi
             done
         fi
 
+        fi   # end of the "everything" steps
+
         echo; echo "== 6/6 RPi Task Manager"
         # one Pi, one edition: remove any other edition so there's no confusion
         # (names split in two so the build scripts that rename this file leave the list alone)
@@ -706,6 +749,7 @@ update)   # update start | run USER | status — update everything on the Pi
                     touch "$tmp/reboot"
                 else
                     echo "   ! The new version didn't install: $(tail -2 "$tmp/tm-install.log" | tr '\n' ' ')"
+                    touch "$tmp/tm-failed"
                 fi
             else
                 echo "   Already the newest version ($have)."
@@ -731,6 +775,12 @@ update)   # update start | run USER | status — update everything on the Pi
             done
             echo "-- The Shelf's Programs folder: the $made Task Manager downloads are now version ${ver:-?}$([ $removed -gt 0 ] && echo "; removed $removed older copies")."
         fi
+        if [ "$mode" = app ]; then
+            if [ -f "$tmp/tm-failed" ]; then finish failed "The new Task Manager version didn't install (see the message above)."
+            elif [ -f "$tmp/reboot" ]; then finish done "RPi400 Task Manager updated to version $new."
+            elif [ -d "$tmp/tm" ]; then finish done "RPi400 Task Manager is already the newest version (${have})."
+            else finish failed "Couldn't reach GitHub to check for a newer Task Manager. Try again in a minute."; fi
+        fi
         finish done "Everything is up to date. $n system package(s) updated."
         ;;
     status)
@@ -739,7 +789,7 @@ update)   # update start | run USER | status — update everything on the Pi
         echo "$st ${t0:-0} ${t1:-0} ${rb:-0}"
         tail -n 15 "$UPD_LOG" 2>/dev/null
         ;;
-    *) echo "usage: rpi400-helper update start|status"; exit 2 ;;
+    *) echo "usage: rpi400-helper update start [app]|status"; exit 2 ;;
     esac
     ;;
 
@@ -747,7 +797,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac
