@@ -287,10 +287,16 @@ STABILITY_MARK = os.path.expanduser("~/.config/rpi400-taskmgr/stability-running.
 
 
 def read_gpu_boost():
-    return GPU_BEGIN in read_file(CFG_PATH)
+    """Graphics boost level: 0 = off, 1 = on, 2 = level 2 (Pi 5-class boards only)."""
+    m = re.search(re.escape(GPU_BEGIN) + r"(.*?)" + re.escape(GPU_END), read_file(CFG_PATH), re.S)
+    if not m:
+        return 0
+    f = re.search(r"gpu_freq=(\d+)", m.group(1))
+    return 2 if f and int(f.group(1)) >= 1100 else 1
 
 
-GPU_BOOST_MHZ = (910, 1000) if IS_PI5 else (500, 600)   # (normal, boosted) graphics speed for this board
+GPU_BOOST_MHZ = (910, 1000, 1100) if IS_PI5 else (500, 600)   # graphics speed for this board: normal, boost, level 2
+GPU_LEVEL_TEXT = {0: "", 1: " · graphics boost", 2: " · graphics boost level 2"}
 
 
 def read_cpu_keep():
@@ -1581,7 +1587,7 @@ class StabilityTest(tk.Toplevel):
         oc = read_oc()
         self.speed_text = oc.replace(" (overclocked)", "")
         self.setting.config(text=f"Testing the current setting: {oc}"
-                                 + (" · graphics boost on" if read_gpu_boost() else ""))
+                                 + GPU_LEVEL_TEXT[read_gpu_boost()])
 
     def start(self):
         if self.running:
@@ -2334,9 +2340,20 @@ class App(tk.Tk):
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
         prow.pack(fill="x", padx=10, pady=(2, 8))
-        self.gpu_switch = ToggleSwitch(prow, f"Graphics boost ({GPU_BOOST_MHZ[1]} MHz)", read_gpu_boost(),
-                                       command=self.act_gpu_boost)
-        self.gpu_switch.pack(side="left")
+        if IS_PI5:   # three steps: normal, boost, level 2
+            tk.Label(p, text="Graphics boost (applies after a reboot)", bg=C["panel"], fg=C["dim"],
+                     font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0), before=prow)
+            grow = tk.Frame(p, bg=C["panel"])
+            grow.pack(fill="x", padx=14, before=prow)
+            self.gpu_var = tk.IntVar(value=read_gpu_boost())
+            for lvl, text in ((0, f"Off ({GPU_BOOST_MHZ[0]})"), (1, f"Boost ({GPU_BOOST_MHZ[1]})"),
+                              (2, f"Level 2 ({GPU_BOOST_MHZ[2]} MHz)")):
+                ttk.Radiobutton(grow, text=text, value=lvl, variable=self.gpu_var,
+                                command=self.act_gpu_level).pack(side="left", padx=(0, 8))
+        else:
+            self.gpu_switch = ToggleSwitch(prow, f"Graphics boost ({GPU_BOOST_MHZ[1]} MHz)", bool(read_gpu_boost()),
+                                           command=self.act_gpu_boost)
+            self.gpu_switch.pack(side="left")
         ttk.Button(prow, text="🧪 Stability test", command=self.act_stability).pack(side="right")
 
         r = box("Remote access & startup", 1, 1)
@@ -2837,9 +2854,27 @@ class App(tk.Tk):
         else:
             self.log(("✔ " if rc == 0 else "✖ ") + "Tailscale on" + (f"\n{out}" if out else ""), ok=rc == 0)
 
+    def act_gpu_level(self):
+        lvl = self.gpu_var.get()
+        if lvl == 2 and not messagebox.askyesno(
+                APP_NAME, f"Level 2 runs the graphics chip at {GPU_BOOST_MHZ[2]} MHz with a small voltage step, "
+                          "so the Pi runs a little warmer. Most boards handle it.\n\n"
+                          "After the reboot, run 🧪 Stability test. If the screen glitches or the Pi freezes, "
+                          "come back here and pick Boost or Off.\n\nSave Level 2?", parent=self):
+            self.gpu_var.set(read_gpu_boost())
+            return
+
+        def done(rc):
+            self.gpu_var.set(read_gpu_boost())
+            if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
+                run_helper("reboot")
+        arg, label = {0: ("off", f"off ({GPU_BOOST_MHZ[0]} MHz)"), 1: ("on", f"on ({GPU_BOOST_MHZ[1]} MHz)"),
+                      2: ("2", f"level 2 ({GPU_BOOST_MHZ[2]} MHz)")}[lvl]
+        self.run_action("Graphics boost " + label, lambda: run_helper("gpu-boost", arg), on_done=done)
+
     def act_gpu_boost(self, on):
         def done(rc):
-            self.gpu_switch.set(read_gpu_boost())
+            self.gpu_switch.set(bool(read_gpu_boost()))
             if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
                 run_helper("reboot")
         self.run_action("Graphics boost " + (f"on ({GPU_BOOST_MHZ[1]} MHz)" if on else f"off ({GPU_BOOST_MHZ[0]} MHz)"),
@@ -3366,7 +3401,7 @@ class App(tk.Tk):
             else:
                 text, col = "Off. You're still signed in, so switching on is instant.", C["dim"]
             self.vpn_info.config(text=text, fg=col)
-        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + (" · graphics boost" if read_gpu_boost() else ""))
+        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + GPU_LEVEL_TEXT[read_gpu_boost()])
         gov = sd.get("governor")
         if gov == "schedutil":
             gov = "ondemand"  # both count as "Balanced"

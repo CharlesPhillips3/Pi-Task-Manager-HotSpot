@@ -24,7 +24,7 @@ Use one edition per Pi. **Update everything** removes any other edition it finds
   - **Update everything:** Raspberry Pi OS and all installed programs, firmware, the local AI engine, [The Shelf](https://github.com/hardwaremack-prog/the-shelf) (your files are kept) and this Task Manager itself, in one go. It also removes old versions and leftovers.
   - Clean memory, Bluetooth rescue and keyboard-only pairing (Ctrl+Alt+B)
   - Hotspot on/off with a join-by-QR code, your own network name and password, 2.4 or 5 GHz, and **phones keep their mobile data** while joined
-  - CPU mode (battery saver to full speed), overclock presets and a stability test
+  - CPU mode (battery saver to full speed, which can stay on after restarts), overclock presets, graphics boost (Level 2 on Pi 5 boards) and a stability test
   - VNC, **Tailscale** (reach the Pi from anywhere) and a **web page** so phones and PCs on your network can use the Task Manager in a browser
   - Reboot and shut down
 - **Who's connected:** everyone on the hotspot, with a visitor log you can save to the Desktop
@@ -33,11 +33,16 @@ Use one edition per Pi. **Update everything** removes any other edition it finds
 
 ## Install
 
-**RPi400 / Pi 4, one line:** open a Terminal on the Pi and run
+**One line:** open a Terminal on the Pi and run the line for your Pi, then `sudo reboot`.
 
+RPi400 / Pi 4:
 ```
 curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
-sudo reboot
+```
+
+RPi500+ / Pi 500 / Pi 5:
+```
+curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi500-taskmgr/get.sh | sudo bash
 ```
 
 Any edition, by hand: copy the folder for your Pi onto it, open a terminal in that folder, and run:
@@ -47,7 +52,7 @@ sudo bash install.sh
 sudo reboot
 ```
 
-To update later, press **Update everything** in the Tools tab. It installs a newer version from this repository when there is one. On the RPi400 edition, **🔄 Check for app update** updates just the Task Manager. To install by hand instead, copy the newer folder over and run `sudo bash install.sh` again; your settings are kept.
+To update later, press **Update everything** in the Tools tab. It installs a newer version from this repository when there is one. On the RPi400 and RPi500+ editions, **🔄 Check for app update** updates just the Task Manager. To install by hand instead, copy the newer folder over and run `sudo bash install.sh` again; your settings are kept.
 
 Each folder has its own README and an illustrated `User Manual.pdf`. To remove everything, run `sudo bash uninstall.sh`.
 

@@ -409,14 +409,23 @@ oc)
 
 gpu-boost)
     # Graphics chip speed-up, kept in its own block, independent of the CPU speed.
-    #   Pi 5 / 500 / 500+: 910 -> 1000 MHz.   Pi 4 / 400: 500 -> 600 MHz (no extra voltage needed).
-    # Placed before the overclock block, so the 2147 MHz preset's own gpu_freq=750 still wins when it's on.
-    case "${2:-}" in on|off) ;; *) echo "usage: rpi400-helper gpu-boost on|off"; exit 2 ;; esac
-    if is_pi5; then g_on=1000; g_off=910; else g_on=600; g_off=500; fi
+    #   Pi 5 / 500 / 500+: 910 -> 1000 MHz (on), or 1100 MHz with a small voltage step (level 2).
+    #   Pi 4 / 400: 500 -> 600 MHz (no extra voltage needed).
+    # Placed before the overclock block, so a CPU preset's own settings still win when it's on
+    # (the 2147 MHz preset's gpu_freq=750, and the Pi 5 presets' equal-or-higher over_voltage_delta).
+    case "${2:-}" in on|1|2|off) ;; *) echo "usage: rpi400-helper gpu-boost on|2|off"; exit 2 ;; esac
+    extra=""
+    if is_pi5; then
+        g_off=910; g_on=1000
+        [ "$2" = 2 ] && { g_on=1100; extra="over_voltage_delta=20000"; }
+    else
+        [ "$2" = 2 ] && { echo "Level 2 graphics boost is only offered on Pi 5-class boards"; exit 1; }
+        g_off=500; g_on=600
+    fi
     cp "$CFG" "$CFG.taskmgr-backup"
     sed -i "/^${GPU_BEGIN}\$/,/^${GPU_END}\$/d" "$CFG"
-    if [ "$2" = on ]; then
-        blk=$(printf '%s\n[all]\ngpu_freq=%s\n%s' "$GPU_BEGIN" "$g_on" "$GPU_END")
+    if [ "$2" != off ]; then
+        blk=$(printf '%s\n[all]\ngpu_freq=%s\n' "$GPU_BEGIN" "$g_on"; [ -n "$extra" ] && echo "$extra"; printf '%s' "$GPU_END")
         if grep -qxF "$OC_BEGIN" "$CFG"; then
             # rebuild: copy without the old graphics block, then put the new one just before the overclock block
             GB="$GPU_BEGIN" GE="$GPU_END" OB="$OC_BEGIN" BLK="$blk" awk \
@@ -426,7 +435,7 @@ gpu-boost)
         else
             printf '%s\n' "$blk" >> "$CFG"
         fi
-        echo "Graphics boost on ($g_on MHz). Reboot to apply."
+        echo "Graphics boost $([ "$2" = 2 ] && echo "level 2" || echo on) ($g_on MHz). Reboot to apply."
     else
         echo "Graphics boost off (normal $g_off MHz). Reboot to apply."
     fi
@@ -845,7 +854,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|2|off|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

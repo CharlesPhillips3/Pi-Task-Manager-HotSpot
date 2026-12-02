@@ -49,6 +49,10 @@ except Exception:
 # ---------------------------------------------------------------- settings
 APP_NAME = "RPi500+ Task Manager"
 VERSION = "1.0"
+GITHUB_REPO = "CharlesPhillips3/Pi-Task-Manager-HotSpot"
+GITHUB_PAGE = f"https://github.com/{GITHUB_REPO}/tree/main/rpi500-taskmgr"
+REMOTE_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi500-taskmgr/VERSION"
+INSTALL_CMD = f"curl -fsSL https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi500-taskmgr/get.sh | sudo bash"
 HELPER = "/usr/local/bin/rpi500-helper"
 LAUNCHER = "/usr/local/bin/rpi500-taskmgr"
 AP_CON = "RPI500-OPEN"            # NetworkManager's name for the hotspot profile (never changes)
@@ -114,6 +118,42 @@ def run(cmd, timeout=8):
         return 124, f"{cmd[0]}: timed out"
     except Exception as e:  # noqa
         return 1, str(e)
+
+
+def installed_version():
+    """The version that's installed (the VERSION file the installer copies next to the app)."""
+    for f in ("/opt/rpi500-taskmgr/VERSION", os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")):
+        try:
+            with open(f) as fh:
+                v = fh.read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    return VERSION
+
+
+def version_key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
+
+
+def remote_version():
+    """(version, None) from GitHub, or (None, a plain-English reason)."""
+    try:
+        req = urllib.request.Request(REMOTE_VERSION_URL, headers={"Cache-Control": "no-cache",
+                                                                  "User-Agent": "rpi500-taskmgr"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            v = r.read(64).decode("ascii", "replace").strip()
+        if not re.fullmatch(r"[\d.]+", v):
+            return None, "GitHub sent back something that isn't a version number."
+        return v, None
+    except Exception as e:  # noqa
+        msg = str(e)
+        if "not yet valid" in msg or "certificate has expired" in msg or "CERTIFICATE_VERIFY_FAILED" in msg:
+            return None, ("GitHub's security certificate didn't check out, which almost always means the Pi's "
+                          f"date is wrong (it thinks it's {time.strftime('%b %d, %Y')}). Press Update everything, "
+                          "which sets the clock first, or run:  sudo timedatectl set-ntp true")
+        return None, f"Couldn't reach GitHub. Is the Pi online (not just on its own hotspot)?\n\n({msg})"
 
 
 def run_helper(*args, timeout=120):
@@ -247,7 +287,21 @@ STABILITY_MARK = os.path.expanduser("~/.config/rpi500-taskmgr/stability-running.
 
 
 def read_gpu_boost():
-    return GPU_BEGIN in read_file(CFG_PATH)
+    """Graphics boost level: 0 = off, 1 = on, 2 = level 2 (Pi 5-class boards only)."""
+    m = re.search(re.escape(GPU_BEGIN) + r"(.*?)" + re.escape(GPU_END), read_file(CFG_PATH), re.S)
+    if not m:
+        return 0
+    f = re.search(r"gpu_freq=(\d+)", m.group(1))
+    return 2 if f and int(f.group(1)) >= 1100 else 1
+
+
+GPU_BOOST_MHZ = (910, 1000, 1100) if IS_PI5 else (500, 600)   # graphics speed for this board: normal, boost, level 2
+GPU_LEVEL_TEXT = {0: "", 1: " · graphics boost", 2: " · graphics boost level 2"}
+
+
+def read_cpu_keep():
+    """Mirrors the helper: Full speed is kept after restarts when CPU_KEEP=performance is set."""
+    return bool(re.search(r"^CPU_KEEP=performance$", read_file(LED_CONF), re.M))
 
 
 def listening_ports():
@@ -1186,14 +1240,15 @@ class BtPairDialog(tk.Toplevel):
 class UpdateWindow(tk.Toplevel):
     """Shows an update's progress live. Closing it doesn't stop the update."""
 
-    def __init__(self, app):
+    def __init__(self, app, app_only=False):
         super().__init__(app)
-        self.app = app
-        self.title("Update everything")
+        self.app, self.app_only = app, app_only
+        heading_text = "🔄  Update RPi500+ Task Manager" if app_only else "⬆  Update everything"
+        self.title(heading_text.split("  ", 1)[1])
         self.configure(bg=C["panel"])
         self.geometry("720x520")
         self.transient(app)
-        tk.Label(self, text="⬆  Update everything", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+        tk.Label(self, text=heading_text, bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
             anchor="w", padx=16, pady=(16, 2))
         self.status = tk.Label(self, text="Starting…", bg=C["panel"], fg=C["amber"], font=FONT_B, anchor="w",
                                justify="left", wraplength=680)
@@ -1233,9 +1288,14 @@ class UpdateWindow(tk.Toplevel):
             now = steps[-1][3:] if steps else "Starting…"
             self.status.config(text=f"{now}   ·   {fmt_dur(time.time() - t0)} so far", fg=C["amber"])
         elif st == "done":
-            self.status.config(text="✔ Everything is up to date." + (" Restart the Pi to finish." if rb else ""),
-                               fg=C["green"])
-            if rb and not self.reboot_btn.winfo_ismapped():
+            last = [l for l in log.splitlines() if l.startswith("== ")]
+            msg = last[-1][3:] if (self.app_only and last) else "Everything is up to date."
+            if self.app_only and rb:
+                msg += " Close and reopen the Task Manager to use it."
+            elif rb:
+                msg += " Restart the Pi to finish."
+            self.status.config(text="✔ " + msg, fg=C["green"])
+            if rb and not self.app_only and not self.reboot_btn.winfo_ismapped():
                 self.reboot_btn.pack(side="right", padx=(0, 8))
         elif st == "failed":
             last = [l for l in log.splitlines() if l.startswith("== ")]
@@ -1527,7 +1587,7 @@ class StabilityTest(tk.Toplevel):
         oc = read_oc()
         self.speed_text = oc.replace(" (overclocked)", "")
         self.setting.config(text=f"Testing the current setting: {oc}"
-                                 + (" · graphics boost on" if IS_PI5 and read_gpu_boost() else ""))
+                                 + GPU_LEVEL_TEXT[read_gpu_boost()])
 
     def start(self):
         if self.running:
@@ -2179,6 +2239,14 @@ class App(tk.Tk):
         self.t_update = tk.Label(m, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w", justify="left",
                                  wraplength=300)
         self.t_update.pack(fill="x", padx=10, pady=(4, 8))
+        vrow = tk.Frame(m, bg=C["panel"])
+        vrow.pack(fill="x", padx=10)
+        ttk.Button(vrow, text="🔄  Check for app update", command=self.act_app_update).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(vrow, text="🔗  Install link", command=self.act_install_link).pack(side="left", padx=(6, 0))
+        self.t_version = tk.Label(m, text=f"This app: version {installed_version()}", bg=C["panel"], fg=C["dim"],
+                                  font=FONT_S, anchor="w", justify="left", wraplength=300)
+        self.t_version.pack(fill="x", padx=10, pady=(4, 8))
 
         b = box("Bluetooth", 0, 1)
         ttk.Button(b, text="🛟  Rescue Bluetooth   (Ctrl+B)", style="Accent.TButton",
@@ -2257,6 +2325,10 @@ class App(tk.Tk):
                           ("performance", "🚀 Full speed")):
             ttk.Radiobutton(p, text=text, value=val, variable=self.gov_var,
                             command=self.act_governor).pack(anchor="w", padx=14)
+        self.keep_var = tk.BooleanVar(value=read_cpu_keep())
+        self._keep_touched = 0.0
+        ttk.Checkbutton(p, text="Keep Full speed after restarts", variable=self.keep_var,
+                        command=self.act_cpu_keep).pack(anchor="w", padx=34)
         tk.Label(p, text="Overclock (applies after a reboot)", bg=C["panel"], fg=C["dim"],
                  font=FONT_S).pack(anchor="w", padx=10, pady=(8, 2))
         ocr = tk.Frame(p, bg=C["panel"])
@@ -2268,8 +2340,19 @@ class App(tk.Tk):
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
         prow.pack(fill="x", padx=10, pady=(2, 8))
-        if IS_PI5:
-            self.gpu_switch = ToggleSwitch(prow, "Graphics boost", read_gpu_boost(), command=self.act_gpu_boost)
+        if IS_PI5:   # three steps: normal, boost, level 2
+            tk.Label(p, text="Graphics boost (applies after a reboot)", bg=C["panel"], fg=C["dim"],
+                     font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0), before=prow)
+            grow = tk.Frame(p, bg=C["panel"])
+            grow.pack(fill="x", padx=14, before=prow)
+            self.gpu_var = tk.IntVar(value=read_gpu_boost())
+            for lvl, text in ((0, f"Off ({GPU_BOOST_MHZ[0]})"), (1, f"Boost ({GPU_BOOST_MHZ[1]})"),
+                              (2, f"Level 2 ({GPU_BOOST_MHZ[2]} MHz)")):
+                ttk.Radiobutton(grow, text=text, value=lvl, variable=self.gpu_var,
+                                command=self.act_gpu_level).pack(side="left", padx=(0, 8))
+        else:
+            self.gpu_switch = ToggleSwitch(prow, f"Graphics boost ({GPU_BOOST_MHZ[1]} MHz)", bool(read_gpu_boost()),
+                                           command=self.act_gpu_boost)
             self.gpu_switch.pack(side="left")
         ttk.Button(prow, text="🧪 Stability test", command=self.act_stability).pack(side="right")
 
@@ -2713,7 +2796,22 @@ class App(tk.Tk):
     def act_governor(self):
         self._gov_touched = time.time()
         g = self.gov_var.get()
+        if g != "performance" and self.keep_var.get():
+            self.keep_var.set(False)   # the helper stops keeping Full speed when another mode is picked
+            self._keep_touched = time.time()
         self.run_action(f"CPU mode → {g}", lambda: run_helper("gov", g))
+
+    def act_cpu_keep(self):
+        on = self.keep_var.get()
+        self._keep_touched = self._gov_touched = time.time()
+        if on:
+            self.gov_var.set("performance")
+
+        def done(rc):
+            if rc != 0:
+                self.keep_var.set(read_cpu_keep())
+        self.run_action("Keep Full speed after restarts: " + ("ON" if on else "OFF"),
+                        lambda: run_helper("gov-keep", "on" if on else "off"), on_done=done)
 
     def act_vpn(self, on):
         vpn = self.slow.get().get("vpn") or {}
@@ -2756,12 +2854,30 @@ class App(tk.Tk):
         else:
             self.log(("✔ " if rc == 0 else "✖ ") + "Tailscale on" + (f"\n{out}" if out else ""), ok=rc == 0)
 
-    def act_gpu_boost(self, on):
+    def act_gpu_level(self):
+        lvl = self.gpu_var.get()
+        if lvl == 2 and not messagebox.askyesno(
+                APP_NAME, f"Level 2 runs the graphics chip at {GPU_BOOST_MHZ[2]} MHz with a small voltage step, "
+                          "so the Pi runs a little warmer. Most boards handle it.\n\n"
+                          "After the reboot, run 🧪 Stability test. If the screen glitches or the Pi freezes, "
+                          "come back here and pick Boost or Off.\n\nSave Level 2?", parent=self):
+            self.gpu_var.set(read_gpu_boost())
+            return
+
         def done(rc):
-            self.gpu_switch.set(read_gpu_boost())
+            self.gpu_var.set(read_gpu_boost())
             if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
                 run_helper("reboot")
-        self.run_action("Graphics boost " + ("on (1000 MHz)" if on else "off"),
+        arg, label = {0: ("off", f"off ({GPU_BOOST_MHZ[0]} MHz)"), 1: ("on", f"on ({GPU_BOOST_MHZ[1]} MHz)"),
+                      2: ("2", f"level 2 ({GPU_BOOST_MHZ[2]} MHz)")}[lvl]
+        self.run_action("Graphics boost " + label, lambda: run_helper("gpu-boost", arg), on_done=done)
+
+    def act_gpu_boost(self, on):
+        def done(rc):
+            self.gpu_switch.set(bool(read_gpu_boost()))
+            if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
+                run_helper("reboot")
+        self.run_action("Graphics boost " + (f"on ({GPU_BOOST_MHZ[1]} MHz)" if on else f"off ({GPU_BOOST_MHZ[0]} MHz)"),
                         lambda: run_helper("gpu-boost", "on" if on else "off"), on_done=done)
 
     def act_stability(self):
@@ -2912,6 +3028,81 @@ class App(tk.Tk):
             self.run_action("Update everything", lambda: run_helper("update", "start", timeout=30), on_done=started)
         else:
             UpdateWindow(self)
+
+    def act_app_update(self):
+        """Check GitHub for a newer Task Manager; install just that if there is one."""
+        for w in self.winfo_children():
+            if isinstance(w, UpdateWindow):
+                w.deiconify(); w.lift(); w.focus_force()
+                return
+        if update_state()[0] == "running":
+            UpdateWindow(self)
+            return
+        have = installed_version()
+        self.t_version.config(text=f"This app: version {have}  ·  checking GitHub…", fg=C["amber"])
+
+        def work():
+            new, err = remote_version()
+            self.after(0, lambda: shown(new, err))
+
+        def shown(new, err):
+            if err:
+                self.t_version.config(text=f"This app: version {have}  ·  couldn't check", fg=C["red"])
+                messagebox.showwarning(APP_NAME, err, parent=self)
+                return
+            if version_key(new) <= version_key(have):
+                self.t_version.config(text=f"This app: version {have}  ·  newest ✔", fg=C["green"])
+                messagebox.showinfo(APP_NAME, f"You have the newest version ({have}).", parent=self)
+                return
+            self.t_version.config(text=f"This app: version {have}  ·  version {new} is available", fg=C["amber"])
+            if not messagebox.askyesno(APP_NAME, f"Version {new} of the {APP_NAME} is on GitHub.\n"
+                                                 f"This Pi has version {have}.\n\n"
+                                                 "Install it now? It takes about a minute and keeps your settings. "
+                                                 "Only the Task Manager is updated, not the rest of the Pi.",
+                                       parent=self):
+                return
+
+            def started(rc):
+                if rc == 0:
+                    UpdateWindow(self, app_only=True)
+            self.run_action(f"Install Task Manager {new}", lambda: run_helper("update", "start", "app", timeout=30),
+                            on_done=started)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def act_install_link(self):
+        """Show the one-line install command (for another Pi) and the GitHub page."""
+        w = tk.Toplevel(self)
+        w.title("Install link")
+        w.configure(bg=C["panel"])
+        w.transient(self)
+        w.resizable(False, False)
+        tk.Label(w, text="🔗  Install on another Pi", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+            anchor="w", padx=16, pady=(16, 4))
+        tk.Label(w, text="On a Raspberry Pi 500+, Pi 500 or Pi 5, open a Terminal, paste this line and press Enter. "
+                         "It downloads the newest version from GitHub and installs it. Then restart the Pi.",
+                 bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=560).pack(anchor="w", padx=16)
+        e = tk.Entry(w, font=("DejaVu Sans Mono", 9), width=78, relief="flat", bg=C["bg"], fg=C["fg"],
+                     readonlybackground=C["bg"], insertbackground=C["fg"])
+        e.insert(0, INSTALL_CMD)
+        e.config(state="readonly")
+        e.pack(fill="x", padx=16, pady=10, ipady=6)
+        row = tk.Frame(w, bg=C["panel"])
+        row.pack(fill="x", padx=16, pady=(0, 14))
+        info = tk.Label(row, text="", bg=C["panel"], fg=C["green"], font=FONT_S)
+
+        def copy(text, what):
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            info.config(text=f"✔ {what} copied")
+        ttk.Button(row, text="📋  Copy install command", style="Accent.TButton",
+                   command=lambda: copy(INSTALL_CMD, "Install command")).pack(side="left")
+        ttk.Button(row, text="Copy page link", command=lambda: copy(GITHUB_PAGE, "Page link")).pack(side="left", padx=6)
+        ttk.Button(row, text="Open GitHub page", command=lambda: webbrowser.open(GITHUB_PAGE)).pack(side="left")
+        info.pack(side="left", padx=8)
+        ttk.Button(row, text="Esc  Close", command=w.destroy).pack(side="right")
+        w.bind("<Escape>", lambda ev: w.destroy())
+        w.after(150, lambda: w.winfo_exists() and w.focus_force())
 
     def act_vnc(self):
         self.run_action("Turn on VNC", lambda: run_helper("vnc-enable"))
@@ -3210,12 +3401,14 @@ class App(tk.Tk):
             else:
                 text, col = "Off. You're still signed in, so switching on is instant.", C["dim"]
             self.vpn_info.config(text=text, fg=col)
-        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + (" · graphics boost" if IS_PI5 and read_gpu_boost() else ""))
+        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + GPU_LEVEL_TEXT[read_gpu_boost()])
         gov = sd.get("governor")
         if gov == "schedutil":
             gov = "ondemand"  # both count as "Balanced"
         if gov and time.time() - self._gov_touched > 6 and self.gov_var.get() != gov:
             self.gov_var.set(gov)
+        if time.time() - self._keep_touched > 6 and self.keep_var.get() != read_cpu_keep():
+            self.keep_var.set(read_cpu_keep())
 
 
 def pair_window():
@@ -3317,7 +3510,7 @@ def listen_for_second_copy(app):
 
 def main():
     if "--version" in sys.argv:
-        print(f"{APP_NAME} {VERSION}")
+        print(f"{APP_NAME} {installed_version()}")
         return
     if "--pair" in sys.argv:
         pair_window()

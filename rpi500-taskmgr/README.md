@@ -6,7 +6,16 @@ A Windows-style Task Manager for the Raspberry Pi 500+ (16 GB, NVMe SSD, RGB key
 
 ## Install
 
-Copy this folder to the Pi, open a terminal in it, and run:
+**One line (easiest).** Open a Terminal on the Pi, paste this and press Enter:
+
+```
+curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi500-taskmgr/get.sh | sudo bash
+sudo reboot
+```
+
+It downloads the newest version from this repo, fixes the Pi's clock first if it's wrong, and runs the installer. Install options work the same way, e.g. `... | sudo SKIP_AI=1 bash`. The same line also updates an existing install. Inside the app, **Tools → 🔗 Install link** shows this line with a Copy button, for setting up another Pi.
+
+**Or by hand.** Copy this folder to the Pi, open a terminal in it, and run:
 
 ```
 sudo bash install.sh
@@ -33,7 +42,7 @@ To remove everything: `sudo bash uninstall.sh`
 | **F2 Processes** | Sortable list (click headers), filter box, End task (**Del**), Force kill (**Shift+Del**) |
 | **F3 Network** | A card per interface with blinking **LINK / RX / TX lights**, speeds, totals, Wi-Fi signal · traffic graph · list of devices connected to your hotspot |
 | **F5 AI** | An on/off **AI** switch and a chat with a small AI that runs entirely on the Pi. It works offline once a model is downloaded |
-| **F4 Tools** | Clean memory · Bluetooth rescue + pair a new device · hotspot on/off with a **join-by-QR-code**, your own name & password, and a switch so phones keep their mobile data · CPU mode (Battery saver / Balanced / Full speed) · overclock presets · stability test · **Update everything** · VNC · **Web page** for phones & PCs · **Tailscale** (reach the Pi from anywhere) · start-at-login · reboot / shut down |
+| **F4 Tools** | Clean memory · Bluetooth rescue + pair a new device · hotspot on/off with a **join-by-QR-code**, your own name & password, and a switch so phones keep their mobile data · CPU mode (Battery saver / Balanced / Full speed, with **Keep Full speed after restarts**) · overclock presets · **Graphics boost** (Off / Boost / Level 2) · stability test · **Update everything** · VNC · **Web page** for phones & PCs · **Tailscale** (reach the Pi from anywhere) · start-at-login · reboot / shut down |
 
 The top bar always shows your IP addresses, a **👥 people counter** for the hotspot, and link lights for `eth0`, `wlan0` and Bluetooth, whatever tab you're on.
 
@@ -74,7 +83,7 @@ The **Power supply** line shows what your charger or bank offered. **5 A** gives
 
 **Clean memory.** Linux uses spare RAM as a file cache on purpose, and it refills over time. Cleaning is most useful right before launching something big, or to pull things back out of swap.
 
-**Overclock.** The Pi 500+ runs at 2.4 GHz. **2.6 GHz** is a mild boost and **2.8 GHz** works on most boards. **3.0 GHz** is the edge of what these chips do: many boards manage it, some don't. The **Graphics boost** switch raises the graphics chip from 910 to 1000 MHz. After any change and reboot, press **🧪 Stability test**. It runs all four cores flat out for 1, 3 or 10 minutes, checks every calculation is right, watches heat and throttling, then says PASSED, STABLE BUT HOT, POWER PROBLEM or FAILED. If the Pi freezes mid-test, the app tells you which speed caused it the next time it starts. The Pi 500+ has no fan, so at 3.0 GHz long heavy jobs may slow themselves to stay cool. Changes apply after a reboot and a backup of `config.txt` is kept. If the Pi won't boot, put the SSD or SD card in another computer, open `config.txt` on the boot drive, and delete the lines between the `rpi500-taskmgr overclock` markers.
+**Overclock.** The Pi 500+ runs at 2.4 GHz. **2.6 GHz** is a mild boost and **2.8 GHz** works on most boards. **3.0 GHz** is the edge of what these chips do: many boards manage it, some don't. **Graphics boost** has three steps: **Off** (910 MHz), **Boost** (1000 MHz) and **Level 2** (1100 MHz with a small voltage step, so the Pi runs a little warmer; most boards handle it). The CPU presets' own voltage settings still apply on top. If the screen glitches or the Pi freezes at Level 2, go back to Boost. After any change and reboot, press **🧪 Stability test**. It runs all four cores flat out for 1, 3 or 10 minutes, checks every calculation is right, watches heat and throttling, then says PASSED, STABLE BUT HOT, POWER PROBLEM or FAILED. If the Pi freezes mid-test, the app tells you which speed caused it the next time it starts. The Pi 500+ has no fan, so at 3.0 GHz long heavy jobs may slow themselves to stay cool. Changes apply after a reboot and a backup of `config.txt` is kept. If the Pi won't boot, put the SSD or SD card in another computer, open `config.txt` on the boot drive, and delete the lines between the `rpi500-taskmgr overclock` markers.
 
 **Flashing power light.** Whenever RPI500-OPEN is running, whether it started by itself at boot or you pressed Ctrl+H, the power light blinks about once a second. It goes back to normal the moment the hotspot stops. This is handled by NetworkManager, so it works even with the Task Manager closed or no screen attached.
 - On the Pi 500+ the **keyboard lights up too**: all the keys breathe blue while the hotspot is on, and your own lighting comes back the moment it stops. This uses Raspberry Pi's `rpi-keyboard-config` tool, which the installer adds.
@@ -120,7 +129,11 @@ If the hotspot is running, switching restarts it and connected devices rejoin af
 
 **Security.** The hotspot password is shared with everyone you hand it to, and anyone on the hotspot can reach VNC. VNC still asks for your Pi username and password, so keep that password a strong one. Only devices signed in to your own Tailscale account can reach the Pi over Tailscale.
 
-**Update everything (Ctrl+U).** One button in the Tools tab brings the whole Pi up to date: Raspberry Pi OS and every installed program (Tailscale included), the firmware, the local AI engine, **The Shelf** (newest version from GitHub; your pictures, music, notes and other files are kept, and it restarts) and this Task Manager itself (only if GitHub has a newer version). It also puts the newest Task Manager downloads in The Shelf's Programs section and deletes older copies there. It also removes old kernels and leftover packages, and any other edition of the Task Manager on the same Pi, so there's only one. A window shows each step live; closing it doesn't stop the update. It needs internet and takes 5–30 minutes, then asks you to restart if needed. From a terminal: `sudo rpi500-helper update start` (progress in `/var/log/rpi500-update.log`).
+**Update everything (Ctrl+U).** One button in the Tools tab brings the whole Pi up to date: Raspberry Pi OS and every installed program (Tailscale included), the firmware, the local AI engine, **The Shelf** (newest version from GitHub; your pictures, music, notes and other files are kept, and it restarts) and this Task Manager itself (only if GitHub has a newer version). It also puts the newest Task Manager downloads in The Shelf's Programs section and deletes older copies there. It also removes old kernels and leftover packages, and any other edition of the Task Manager on the same Pi, so there's only one. A window shows each step live; closing it doesn't stop the update. It needs internet and takes 5–30 minutes, then asks you to restart if needed. From a terminal: `sudo rpi500-helper update start` (progress in `/var/log/rpi500-update.log`). Before anything else it checks the Pi's date and time and fixes it if it's wrong (a wrong date makes every download fail with *"Not live until …"* or *"is not signed"*). It tries the normal time servers first, then a web server's clock, which still works on networks that block time servers.
+
+**Check for app update.** Under Update everything, the Tools tab shows the installed version. **🔄 Check for app update** asks GitHub for the newest version and, if there's a newer one, installs just the Task Manager (about a minute, settings kept, nothing else on the Pi is touched). From a terminal: `sudo rpi500-helper update start app`.
+
+**Full speed that stays on.** Tick **Keep Full speed after restarts** under the CPU modes. The Pi switches to Full speed now and again at every start-up. Picking Battery saver or Balanced unticks it. From a terminal: `sudo rpi500-helper gov-keep on` / `off`.
 
 **Your username** is shown in the top bar (👤), next to the Pi's address.
 
