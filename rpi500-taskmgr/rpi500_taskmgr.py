@@ -218,10 +218,12 @@ def fmt_uptime(sec):
 MODEL_NAME = read_file("/proc/device-tree/model").replace("\x00", "")
 IS_PI5 = "bcm2712" in read_file("/proc/device-tree/compatible").replace("\x00", " ")   # Pi 5 / 500 / 500+
 IS_500 = "500" in MODEL_NAME
-OC_PRESETS = ([("stock", "Stock", "stock 2.4 GHz"), ("2600", "2.6", "2.6 GHz"), ("2800", "2.8", "2.8 GHz"),
-               ("3000", "3.0", "3.0 GHz")]
+OC_PRESETS = ([("stock", "Stock\n2.4 GHz", "stock 2.4 GHz"), ("2600", "Stage 1\n2.6 GHz", "Stage 1 (2.6 GHz)"),
+               ("2800", "Stage 2\n2.8 GHz", "Stage 2 (2.8 GHz)"), ("3000", "Stage 3\n3.0 GHz", "Stage 3 (3.0 GHz)")]
               if IS_PI5 else
-              [("stock", "Stock", "stock speed"), ("2000", "2.0 GHz", "2.0 GHz"), ("2147", "2.15", "2.15 GHz")])
+              [("stock", "Stock\nnormal", "stock speed"), ("1900", "Stage 1\n1.9 GHz", "Stage 1 (1.9 GHz)"),
+               ("2000", "Stage 2\n2.0 GHz", "Stage 2 (2.0 GHz)"), ("2147", "Stage 3\n2.15 GHz", "Stage 3 (2.15 GHz)")])
+OC_STAGE = {p: i for i, (p, _, _) in enumerate(OC_PRESETS)}   # "2600" -> 1, ... (stock -> 0)
 
 
 def read_be_u32(path):
@@ -276,7 +278,10 @@ def read_oc():
     m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
     if m:
         f = re.search(r"arm_freq=(\d+)", m.group(1))
-        return f"{f.group(1)} MHz (overclocked)" if f else "Overclocked"
+        if not f:
+            return "Overclocked"
+        st = OC_STAGE.get(f.group(1))
+        return (f"Stage {st}, " if st else "") + f"{f.group(1)} MHz (overclocked)"
     if re.search(r"^\s*arm_freq\s*=", txt, re.M):
         return "Custom (set by hand in config.txt)"
     return "Stock"
@@ -290,16 +295,17 @@ GFX_SCORES = os.path.expanduser("~/.config/rpi500-taskmgr/graphics-scores.json")
 
 
 def read_gpu_boost():
-    """Graphics boost level: 0 = off, 1 = on, 2 = level 2 (Pi 5-class boards only)."""
+    """Graphics boost stage: 0 = off, 1, 2 or 3."""
     m = re.search(re.escape(GPU_BEGIN) + r"(.*?)" + re.escape(GPU_END), read_file(CFG_PATH), re.S)
     if not m:
         return 0
     f = re.search(r"gpu_freq=(\d+)", m.group(1))
-    return 2 if f and int(f.group(1)) >= GPU_BOOST_MHZ[2] else 1
+    mhz = int(f.group(1)) if f else 0
+    return 3 if mhz >= GPU_BOOST_MHZ[3] else 2 if mhz >= GPU_BOOST_MHZ[2] else 1
 
 
-GPU_BOOST_MHZ = (910, 1000, 1100) if IS_PI5 else (500, 600, 700)   # graphics speed for this board: normal, boost, level 2
-GPU_LEVEL_TEXT = {0: "", 1: " · graphics boost", 2: " · graphics boost level 2"}
+GPU_BOOST_MHZ = (910, 1000, 1100, 1150) if IS_PI5 else (500, 600, 700, 750)   # graphics speed: off, stage 1, 2, 3
+GPU_LEVEL_TEXT = {0: "", 1: " · graphics stage 1", 2: " · graphics stage 2", 3: " · graphics stage 3"}
 
 
 def read_cpu_keep():
@@ -1691,7 +1697,7 @@ class StabilityTest(tk.Toplevel):
 
 
 # ---------------------------------------------------------------- graphics test
-GFX_LEVEL_NAME = {0: "Off", 1: "Boost", 2: "Level 2"}
+GFX_LEVEL_NAME = {0: "Off", 1: "Stage 1", 2: "Stage 2", 3: "Stage 3"}
 
 
 def glmark2_cmd():
@@ -1727,7 +1733,7 @@ def load_gfx_scores():
 
 class GraphicsTest(tk.Toplevel):
     """Runs the glmark2 graphics benchmark: checks the graphics boost really took effect, gives a score to
-    compare Off / Boost / Level 2, and watches heat, throttling and crashes. Ends with a plain verdict."""
+    compare Off / Stage 1 / 2 / 3, and watches heat, throttling and crashes. Ends with a plain verdict."""
 
     def __init__(self, app):
         super().__init__(app)
@@ -1747,7 +1753,7 @@ class GraphicsTest(tk.Toplevel):
                                 wraplength=620)
         self.setting.pack(fill="x", padx=14)
         tk.Label(self, text="Opens a window of moving 3D scenes and measures how fast the graphics chip draws them "
-                            "(the glmark2 score: higher is faster). Run it at Off, Boost and Level 2 to see which "
+                            "(the glmark2 score: higher is faster). Run it at Off and each stage to see which "
                             "is fastest on your Pi. Save your work first: if a setting is too high, the Pi may freeze. "
                             "Don't move or cover the test window while it runs.",
                  bg=C["panel"], fg=C["dim"], font=FONT_S, wraplength=620, justify="left").pack(fill="x", padx=14, pady=(4, 6))
@@ -2641,14 +2647,14 @@ class App(tk.Tk):
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
         prow.pack(fill="x", padx=10, pady=(2, 8))
-        if True:   # three steps on every board: normal, boost, level 2
-            tk.Label(p, text="Graphics boost (applies after a reboot)", bg=C["panel"], fg=C["dim"],
+        if True:   # four steps on every board: off, stage 1, 2, 3
+            tk.Label(p, text="Graphics boost stage (applies after a reboot)", bg=C["panel"], fg=C["dim"],
                      font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0), before=prow)
             grow = tk.Frame(p, bg=C["panel"])
             grow.pack(fill="x", padx=14, before=prow)
             self.gpu_var = tk.IntVar(value=read_gpu_boost())
-            for lvl, text in ((0, f"Off ({GPU_BOOST_MHZ[0]})"), (1, f"Boost ({GPU_BOOST_MHZ[1]})"),
-                              (2, f"Level 2 ({GPU_BOOST_MHZ[2]} MHz)")):
+            for lvl, text in ((0, f"Off · {GPU_BOOST_MHZ[0]}"), (1, f"1 · {GPU_BOOST_MHZ[1]}"),
+                              (2, f"2 · {GPU_BOOST_MHZ[2]}"), (3, f"3 · {GPU_BOOST_MHZ[3]} MHz")):
                 ttk.Radiobutton(grow, text=text, value=lvl, variable=self.gpu_var,
                                 command=self.act_gpu_level).pack(side="left", padx=(0, 8))
         else:
@@ -3158,11 +3164,16 @@ class App(tk.Tk):
 
     def act_gpu_level(self):
         lvl = self.gpu_var.get()
-        if lvl == 2 and not messagebox.askyesno(
-                APP_NAME, f"Level 2 runs the graphics chip at {GPU_BOOST_MHZ[2]} MHz with a small voltage step, "
-                          "so the Pi runs a little warmer. Most boards handle it.\n\n"
-                          "After the reboot, run 🧪 Stability test. If the screen glitches or the Pi freezes, "
-                          "come back here and pick Boost or Off.\n\nSave Level 2?", parent=self):
+        warn = {2: f"Stage 2 runs the graphics chip at {GPU_BOOST_MHZ[2]} MHz with a small voltage step, "
+                   "so the Pi runs a little warmer. Most boards handle it.",
+                3: f"Stage 3 runs the graphics chip at {GPU_BOOST_MHZ[3]} MHz. "
+                   + ("That's the edge of what Pi 5 chips do: the firmware won't give the chip any more voltage, "
+                      "so some boards manage it and some don't." if IS_PI5 else
+                      "That's the usual top speed for a Pi 4 / 400 graphics chip, with a bigger voltage step "
+                      "(over_voltage=6), so the Pi runs warmer. Many boards manage it, some don't.")}.get(lvl)
+        if warn and not messagebox.askyesno(
+                APP_NAME, warn + "\n\nAfter the reboot, run 🎮 Graphics test. If the screen glitches or the Pi "
+                          f"freezes, come back here and pick a lower stage.\n\nSave Stage {lvl}?", parent=self):
             self.gpu_var.set(read_gpu_boost())
             return
 
@@ -3170,8 +3181,8 @@ class App(tk.Tk):
             self.gpu_var.set(read_gpu_boost())
             if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
                 run_helper("reboot")
-        arg, label = {0: ("off", f"off ({GPU_BOOST_MHZ[0]} MHz)"), 1: ("on", f"on ({GPU_BOOST_MHZ[1]} MHz)"),
-                      2: ("2", f"level 2 ({GPU_BOOST_MHZ[2]} MHz)")}[lvl]
+        arg = "off" if lvl == 0 else str(lvl)
+        label = f"off ({GPU_BOOST_MHZ[0]} MHz)" if lvl == 0 else f"stage {lvl} ({GPU_BOOST_MHZ[lvl]} MHz)"
         self.run_action("Graphics boost " + label, lambda: run_helper("gpu-boost", arg), on_done=done)
 
     def act_gpu_boost(self, on):
@@ -3180,7 +3191,7 @@ class App(tk.Tk):
             if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
                 run_helper("reboot")
         self.run_action("Graphics boost " + (f"on ({GPU_BOOST_MHZ[1]} MHz)" if on else f"off ({GPU_BOOST_MHZ[0]} MHz)"),
-                        lambda: run_helper("gpu-boost", "on" if on else "off"), on_done=done)
+                        lambda: run_helper("gpu-boost", "1" if on else "off"), on_done=done)
 
     def act_stability(self):
         w = getattr(self, "_stab_win", None)
@@ -3240,9 +3251,9 @@ class App(tk.Tk):
             "under load, so this speed isn't stable on your board. Choose a lower speed on the Tools tab.", parent=self)
 
     def act_overclock(self, prof, text):
-        extra = ("\n\n3.0 GHz is the edge of what these chips do. Many boards manage it, some don't. After the "
-                 "reboot, run the Stability test. If the Pi freezes or won't start, go back to 2.8 GHz."
-                 if prof == "3000" else "")
+        extra = (f"\n\nStage 3 is the edge of what these chips do. Many boards manage it, some don't. After the "
+                 f"reboot, run the Stability test. If the Pi freezes or won't start, go back to {OC_PRESETS[2][2]}."
+                 if OC_STAGE.get(prof) == 3 else "")
         msg = (f"Set CPU speed to {text}?{extra}\n\nThis edits {CFG_PATH} (a backup is kept) and takes effect after a reboot. "
                "Faster speeds run warmer and draw more power, so a weak battery bank may trigger the under-voltage light.\n\n"
                "If the Pi ever fails to boot: put the SD card in another computer and delete the lines between "

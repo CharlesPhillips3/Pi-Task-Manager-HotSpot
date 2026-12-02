@@ -73,10 +73,12 @@ def _is_pi5():
         return False
 
 
-OC_PRESETS = ([("stock", "Stock", "stock 2.4 GHz"), ("2600", "2.6", "2.6 GHz"), ("2800", "2.8", "2.8 GHz"),
-               ("3000", "3.0", "3.0 GHz")]
+OC_PRESETS = ([("stock", "Stock", "stock 2.4 GHz"), ("2600", "Stage 1 · 2.6", "Stage 1 (2.6 GHz)"),
+               ("2800", "Stage 2 · 2.8", "Stage 2 (2.8 GHz)"), ("3000", "Stage 3 · 3.0", "Stage 3 (3.0 GHz)")]
               if _is_pi5() else
-              [("stock", "Stock", "stock speed"), ("2000", "2.0 GHz", "2.0 GHz"), ("2147", "2.15", "2.15 GHz")])
+              [("stock", "Stock", "stock speed"), ("1900", "Stage 1 · 1.9", "Stage 1 (1.9 GHz)"),
+               ("2000", "Stage 2 · 2.0", "Stage 2 (2.0 GHz)"), ("2147", "Stage 3 · 2.15", "Stage 3 (2.15 GHz)")])
+OC_STAGE = {p: i for i, (p, _, _) in enumerate(OC_PRESETS)}
 SESSION_HOURS = 12
 
 
@@ -149,7 +151,10 @@ def read_oc():
     m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
     if m:
         f = re.search(r"arm_freq=(\d+)", m.group(1))
-        return f"{f.group(1)} MHz (overclocked)" if f else "Overclocked"
+        if not f:
+            return "Overclocked"
+        st = OC_STAGE.get(f.group(1))
+        return (f"Stage {st}, " if st else "") + f"{f.group(1)} MHz (overclocked)"
     if re.search(r"^\s*arm_freq\s*=", txt, re.M):
         return "Custom (set by hand in config.txt)"
     return "Stock"
