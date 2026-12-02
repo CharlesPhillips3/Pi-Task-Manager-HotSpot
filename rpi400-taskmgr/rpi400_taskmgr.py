@@ -141,7 +141,7 @@ def version_key(v):
 def remote_version():
     """(version, None) from GitHub, or (None, a plain-English reason)."""
     try:
-        req = urllib.request.Request(REMOTE_VERSION_URL, headers={"Cache-Control": "no-cache",
+        req = urllib.request.Request(f"{REMOTE_VERSION_URL}?t={int(time.time())}", headers={"Cache-Control": "no-cache",
                                                                   "User-Agent": "rpi400-taskmgr"})
         with urllib.request.urlopen(req, timeout=12) as r:
             v = r.read(64).decode("ascii", "replace").strip()
@@ -295,10 +295,10 @@ def read_gpu_boost():
     if not m:
         return 0
     f = re.search(r"gpu_freq=(\d+)", m.group(1))
-    return 2 if f and int(f.group(1)) >= 1100 else 1
+    return 2 if f and int(f.group(1)) >= GPU_BOOST_MHZ[2] else 1
 
 
-GPU_BOOST_MHZ = (910, 1000, 1100) if IS_PI5 else (500, 600)   # graphics speed for this board: normal, boost, level 2
+GPU_BOOST_MHZ = (910, 1000, 1100) if IS_PI5 else (500, 600, 700)   # graphics speed for this board: normal, boost, level 2
 GPU_LEVEL_TEXT = {0: "", 1: " · graphics boost", 2: " · graphics boost level 2"}
 
 
@@ -2635,7 +2635,7 @@ class App(tk.Tk):
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
         prow.pack(fill="x", padx=10, pady=(2, 8))
-        if IS_PI5:   # three steps: normal, boost, level 2
+        if True:   # three steps on every board: normal, boost, level 2
             tk.Label(p, text="Graphics boost (applies after a reboot)", bg=C["panel"], fg=C["dim"],
                      font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0), before=prow)
             grow = tk.Frame(p, bg=C["panel"])

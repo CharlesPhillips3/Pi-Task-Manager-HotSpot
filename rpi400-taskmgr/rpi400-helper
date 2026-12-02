@@ -410,7 +410,7 @@ oc)
 gpu-boost)
     # Graphics chip speed-up, kept in its own block, independent of the CPU speed.
     #   Pi 5 / 500 / 500+: 910 -> 1000 MHz (on), or 1100 MHz with a small voltage step (level 2).
-    #   Pi 4 / 400: 500 -> 600 MHz (no extra voltage needed).
+    #   Pi 4 / 400: 500 -> 600 MHz (on), or 700 MHz with a small voltage step (level 2).
     # Placed before the overclock block, so a CPU preset's own settings still win when it's on
     # (the 2147 MHz preset's gpu_freq=750, and the Pi 5 presets' equal-or-higher over_voltage_delta).
     case "${2:-}" in on|1|2|off) ;; *) echo "usage: rpi400-helper gpu-boost on|2|off"; exit 2 ;; esac
@@ -419,8 +419,8 @@ gpu-boost)
         g_off=910; g_on=1000
         [ "$2" = 2 ] && { g_on=1100; extra="over_voltage_delta=20000"; }
     else
-        [ "$2" = 2 ] && { echo "Level 2 graphics boost is only offered on Pi 5-class boards"; exit 1; }
         g_off=500; g_on=600
+        [ "$2" = 2 ] && { g_on=700; extra="over_voltage=4"; }
     fi
     cp "$CFG" "$CFG.taskmgr-backup"
     sed -i "/^${GPU_BEGIN}\$/,/^${GPU_END}\$/d" "$CFG"
