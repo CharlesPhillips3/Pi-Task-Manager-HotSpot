@@ -131,6 +131,8 @@ If the hotspot is running, switching restarts it and connected devices rejoin af
 
 **Graphics boost.** The switch in the Performance box raises the graphics chip from 500 to 600 MHz (smoother desktop, video and browser scrolling), with no extra voltage. It applies after a reboot and works alongside the overclock presets; the 2147 MHz preset already runs graphics at 750 MHz, so it wins while it's on. If the screen ever glitches, switch it off and reboot.
 
+**🎮 Graphics test.** Next to the Stability test. It runs **glmark2**, a free graphics benchmark (it offers to install it the first time), in a window of moving 3D scenes. **Score** (about 6 minutes) gives a number to compare: run it once at each Graphics boost setting and the **Your results** list shows which is fastest (★ best). **Stress 5 / 10 min** keeps it drawing to check a setting is stable. While it runs you see the graphics chip's real speed, the temperature and the throttle lights. It also checks the boost really took effect: if the Pi is still at the old speed it tells you to reboot first. It ends with PASSED, STABLE BUT HELD BACK, POWER PROBLEM or FAILED. If the Pi freezes mid-test, the app tells you which setting caused it the next time it starts.
+
 **Check for app update.** Under Update everything, the Tools tab shows the installed version. **🔄 Check for app update** asks GitHub for the newest version and, if there's a newer one, installs just the Task Manager (about a minute, settings kept, nothing else on the Pi is touched). From a terminal: `sudo rpi400-helper update start app`.
 
 **Your username** is shown in the top bar (👤), next to the Pi's address.

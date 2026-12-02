@@ -441,6 +441,19 @@ gpu-boost)
     fi
     ;;
 
+gfx-install)   # installs glmark2, the graphics benchmark the Graphics test uses
+    export DEBIAN_FRONTEND=noninteractive
+    ok=0
+    for pkg in glmark2-es2-wayland glmark2-es2 glmark2-wayland glmark2; do
+        apt-get install -y "$pkg" >/dev/null 2>&1 && ok=1
+    done
+    if [ "$ok" = 0 ]; then
+        apt-get update -qq >/dev/null 2>&1
+        for pkg in glmark2-es2-wayland glmark2-es2; do apt-get install -y "$pkg" >/dev/null 2>&1 && ok=1; done
+    fi
+    [ "$ok" = 1 ] && echo "Graphics benchmark (glmark2) installed." \
+        || { echo "Couldn't install glmark2. Is the Pi online? Try: sudo apt install glmark2-es2-wayland"; exit 1; }
+    ;;
 gov)
     g="${2:-}"
     case "$g" in powersave|ondemand|performance) ;; *) echo "mode must be powersave, ondemand or performance"; exit 2 ;; esac
@@ -854,7 +867,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|2|off|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|2|off|gfx-install|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

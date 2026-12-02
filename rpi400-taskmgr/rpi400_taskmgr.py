@@ -19,6 +19,7 @@ import re
 import csv
 import json
 import queue
+import signal
 import select
 import fcntl
 import urllib.request
@@ -284,6 +285,8 @@ def read_oc():
 GPU_BEGIN = OC_BEGIN.replace("overclock", "graphics boost")
 GPU_END = OC_END.replace("overclock", "graphics boost")
 STABILITY_MARK = os.path.expanduser("~/.config/rpi400-taskmgr/stability-running.json")
+GFX_MARK = os.path.expanduser("~/.config/rpi400-taskmgr/graphics-test-running.json")
+GFX_SCORES = os.path.expanduser("~/.config/rpi400-taskmgr/graphics-scores.json")
 
 
 def read_gpu_boost():
@@ -1682,6 +1685,298 @@ class StabilityTest(tk.Toplevel):
             self.destroy()
 
 
+# ---------------------------------------------------------------- graphics test
+GFX_LEVEL_NAME = {0: "Off", 1: "Boost", 2: "Level 2"}
+
+
+def glmark2_cmd():
+    """The glmark2 build that suits this desktop (Wayland or X11), or None if it isn't installed."""
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    order = (["glmark2-es2-wayland", "glmark2-wayland", "glmark2-es2", "glmark2"] if wayland
+             else ["glmark2-es2", "glmark2", "glmark2-es2-wayland", "glmark2-wayland"])
+    for name in order:
+        if shutil.which(name):
+            return name
+    return None
+
+
+def gpu_clock_mhz():
+    """The graphics chip's speed right now (it drops when idle)."""
+    m = re.search(r"=(\d+)", vcgen("measure_clock", "v3d"))
+    return int(m.group(1)) / 1e6 if m else None
+
+
+def gpu_freq_applied():
+    """The graphics speed the firmware actually started with (changes in config.txt need a reboot)."""
+    m = re.search(r"=(\d+)", vcgen("get_config", "gpu_freq"))
+    return int(m.group(1)) if m and int(m.group(1)) > 0 else None
+
+
+def load_gfx_scores():
+    try:
+        with open(GFX_SCORES) as f:
+            return json.load(f)[-30:]
+    except (OSError, ValueError):
+        return []
+
+
+class GraphicsTest(tk.Toplevel):
+    """Runs the glmark2 graphics benchmark: checks the graphics boost really took effect, gives a score to
+    compare Off / Boost / Level 2, and watches heat, throttling and crashes. Ends with a plain verdict."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.proc = None
+        self.running = False
+        self.lines = queue.Queue()
+        self.title("Graphics test")
+        self.configure(bg=C["panel"])
+        self.geometry("660x660")
+        self.minsize(600, 600)
+        self.transient(app)
+
+        tk.Label(self, text="🎮  Graphics test", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+            anchor="w", padx=14, pady=(14, 2))
+        self.setting = tk.Label(self, text="", bg=C["panel"], fg=C["dim"], font=FONT, anchor="w", justify="left",
+                                wraplength=620)
+        self.setting.pack(fill="x", padx=14)
+        tk.Label(self, text="Opens a window of moving 3D scenes and measures how fast the graphics chip draws them "
+                            "(the glmark2 score: higher is faster). Run it at Off, Boost and Level 2 to see which "
+                            "is fastest on your Pi. Save your work first: if a setting is too high, the Pi may freeze. "
+                            "Don't move or cover the test window while it runs.",
+                 bg=C["panel"], fg=C["dim"], font=FONT_S, wraplength=620, justify="left").pack(fill="x", padx=14, pady=(4, 6))
+
+        mode = tk.Frame(self, bg=C["panel"])
+        mode.pack(fill="x", padx=14)
+        tk.Label(mode, text="Test:", bg=C["panel"], fg=C["fg"], font=FONT).pack(side="left")
+        self.mode = tk.StringVar(value="score")
+        for val, text in (("score", "Score (about 6 min)"), ("5", "Stress 5 min"), ("10", "Stress 10 min")):
+            ttk.Radiobutton(mode, text=text, value=val, variable=self.mode).pack(side="left", padx=6)
+
+        self.graph = Graph(self, [("Graphics clock", C["accent"]), ("Temperature ×10", C["amber"])], height=120,
+                           maxlen=120, fixed_max=1200, fmt=lambda v: f"{v:.0f} MHz")
+        self.graph.pack(fill="x", padx=14, pady=(8, 6))
+        stats = tk.Frame(self, bg=C["panel"])
+        stats.pack(fill="x", padx=14)
+        self.v = {}
+        for i, key in enumerate(("Graphics clock", "Temperature", "Scene", "FPS", "Time")):
+            tk.Label(stats, text=key, bg=C["panel"], fg=C["dim"], font=FONT_S).grid(row=0, column=i, sticky="w", padx=(0, 20))
+            self.v[key] = tk.Label(stats, text="—", bg=C["panel"], fg=C["fg"], font=(FAM, 13, "bold"))
+            self.v[key].grid(row=1, column=i, sticky="w", padx=(0, 20))
+        lights = tk.Frame(self, bg=C["panel"])
+        lights.pack(fill="x", padx=12, pady=(8, 0))
+        self.l_speed, self.l_power, self.l_throttle, self.l_crash = (Light(lights, n) for n in
+                                                                     ("At set speed", "Power", "Throttled", "Crashed"))
+        for w in (self.l_speed, self.l_power, self.l_throttle, self.l_crash):
+            w.pack(side="left")
+        self.bar = ttk.Progressbar(self, mode="determinate", maximum=100)
+        self.bar.pack(fill="x", padx=14, pady=(10, 4))
+        self.verdict = tk.Label(self, text="Press Enter to start.", bg=C["panel"], fg=C["fg"], font=(FAM, 11, "bold"),
+                                wraplength=620, justify="left", anchor="w")
+        self.verdict.pack(fill="x", padx=14, pady=(4, 6))
+
+        tk.Label(self, text="Your results (newest first)", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(anchor="w", padx=14)
+        self.results = tk.Text(self, height=6, bg=C["bg"], fg=C["fg"], font=("DejaVu Sans Mono", 9), relief="flat",
+                               highlightthickness=0, padx=8, pady=4)
+        self.results.pack(fill="x", padx=14, pady=(2, 8))
+
+        btns = tk.Frame(self, bg=C["panel"])
+        btns.pack(fill="x", padx=14, pady=(0, 14))
+        self.start_btn = ttk.Button(btns, text="Enter  Start", style="Accent.TButton", command=self.start)
+        self.start_btn.pack(side="left")
+        ttk.Button(btns, text="Esc  Stop / Close", command=self.stop_or_close).pack(side="left", padx=6)
+        self.bind("<Return>", lambda e: self.start())
+        self.bind("<Escape>", lambda e: self.stop_or_close())
+        self.protocol("WM_DELETE_WINDOW", self.stop_or_close)
+        self._show_setting()
+        self._show_results()
+        self.after(150, lambda: self.winfo_exists() and self.focus_force())
+
+    def _show_setting(self):
+        self.level = read_gpu_boost()
+        self.expect = GPU_BOOST_MHZ[min(self.level, len(GPU_BOOST_MHZ) - 1)]
+        self.applied = gpu_freq_applied()
+        text = f"Graphics boost: {GFX_LEVEL_NAME[self.level]} ({self.expect} MHz)  ·  CPU: {read_oc()}"
+        self.pending = bool(self.applied and self.applied != self.expect)
+        if self.pending:
+            text += (f"\n⚠ The Pi is still running graphics at {self.applied} MHz. The new setting applies after a "
+                     "reboot, so restart the Pi before testing it.")
+        self.setting.config(text=text, fg=C["amber"] if self.pending else C["dim"])
+
+    def _show_results(self):
+        rows = load_gfx_scores()
+        best = max((r.get("score", 0) for r in rows), default=0)
+        self.results.config(state="normal")
+        self.results.delete("1.0", "end")
+        if not rows:
+            self.results.insert("end", "No results yet. Run a Score test at each graphics setting to compare them.")
+        for r in reversed(rows):
+            mark = "  ★ best" if r.get("score") == best and best else ""
+            self.results.insert("end", f"{r.get('when', '?'):<17} {r.get('setting', '?'):<26} score {r.get('score', 0):>6}"
+                                       f"   hottest {r.get('hottest', 0):.0f}°C{mark}\n")
+        self.results.config(state="disabled")
+
+    def start(self):
+        if self.running:
+            return
+        cmd = glmark2_cmd()
+        if not cmd:
+            if not messagebox.askyesno(APP_NAME, "The Graphics test uses glmark2, a free graphics benchmark that isn't "
+                                                 "installed yet (about 10 MB).\n\nInstall it now? It needs internet.",
+                                       parent=self):
+                return
+            self.verdict.config(text="Installing glmark2…", fg=C["amber"])
+
+            def done(rc):
+                if self.winfo_exists():
+                    if rc == 0 and glmark2_cmd():
+                        self.verdict.config(text="glmark2 installed. Press Enter to start.", fg=C["fg"])
+                    else:
+                        self.verdict.config(text="✖ Couldn't install glmark2 (see the log).", fg=C["red"])
+            self.app.run_action("Install graphics benchmark", lambda: run_helper("gfx-install", timeout=600), on_done=done)
+            return
+        self._show_setting()
+        if self.pending and not messagebox.askyesno(APP_NAME, "The new graphics setting hasn't been applied yet (it "
+                                                              "needs a reboot). Test the current speed anyway?", parent=self):
+            return
+        m = self.mode.get()
+        self.secs = 0 if m == "score" else int(m) * 60
+        self.t0 = time.time()
+        self.max_t, self.max_clk, self.seen = 0.0, 0.0, 0
+        self.score, self.stopped, self.errors = None, False, []
+        self.running = True
+        for w in (self.l_speed, self.l_power, self.l_throttle, self.l_crash):
+            w.set(C["green"])
+        self.l_speed.set(None)
+        self.setting_text = f"{GFX_LEVEL_NAME[self.level]} ({self.applied or self.expect} MHz)"
+        try:
+            os.makedirs(os.path.dirname(GFX_MARK), exist_ok=True)
+            with open(GFX_MARK, "w") as f:   # if the Pi freezes, the app finds this after the restart
+                json.dump({"setting": self.setting_text, "started": self.t0, "pid": os.getpid(),
+                           "boot": psutil.boot_time()}, f)
+        except OSError:
+            pass
+        args = [cmd, "-s", "800x600"] + ([] if m == "score" else ["--run-forever"])
+        if shutil.which("stdbuf"):
+            args = ["stdbuf", "-oL"] + args
+        try:
+            self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         bufsize=1, start_new_session=True)
+        except OSError as e:
+            self.running = False
+            self.verdict.config(text=f"✖ Couldn't start glmark2: {e}", fg=C["red"])
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+        self.verdict.config(text="Running… the test window shows the moving scenes.", fg=C["fg"])
+        self.app.log(f"▶ Graphics test started ({'score' if m == 'score' else m + ' min stress'} at {self.setting_text})")
+        self._tick()
+
+    def _read(self, proc):
+        for line in proc.stdout:
+            self.lines.put(line.rstrip())
+
+    def _tick(self):
+        if not self.running or not self.winfo_exists():
+            return
+        el = time.time() - self.t0
+        while not self.lines.empty():
+            line = self.lines.get()
+            m = re.match(r"\[(\w[\w-]*)\].*FPS:\s*(\d+)", line)
+            if m:
+                self.v["Scene"].config(text=m.group(1))
+                self.v["FPS"].config(text=m.group(2))
+            m = re.search(r"glmark2 Score:\s*(\d+)", line)
+            if m:
+                self.score = int(m.group(1))
+            if re.search(r"\b(Error|error|failed|Failed)\b", line) and "FPS" not in line:
+                self.errors.append(line.strip())
+        t = cpu_temp() or 0.0
+        clk = gpu_clock_mhz() or 0.0
+        self.max_t, self.max_clk = max(self.max_t, t), max(self.max_clk, clk)
+        self.graph.push(clk, t * 10)
+        th = self.app.slow.get().get("throttled") or 0
+        self.seen |= th & 0xF
+        self.v["Graphics clock"].config(text=f"{clk:.0f} MHz" if clk else "—")
+        self.v["Temperature"].config(text=f"{t:.0f}°C", fg=C["red"] if t >= 80 else C["amber"] if t >= 70 else C["fg"])
+        self.v["Time"].config(text=fmt_dur(max(0, self.secs - el)) + " left" if self.secs else fmt_dur(el))
+        self.bar.config(value=min(100, el * 100 / self.secs) if self.secs else min(95, el * 100 / 360))
+        if el > 8 and self.max_clk:
+            self.l_speed.set(C["green"] if self.max_clk >= (self.applied or self.expect) - 25 else C["amber"])
+        self.l_power.set(C["red"] if self.seen & 0x1 else C["green"])
+        self.l_throttle.set(C["amber"] if self.seen & 0xE else C["green"])
+        ended = self.proc.poll() is not None
+        if ended or (self.secs and el >= self.secs):
+            self._finish(crashed=ended and (self.proc.returncode != 0 or (not self.secs and self.score is None)))
+        else:
+            self.after(1000, self._tick)
+
+    def _kill(self):
+        p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                p.terminate()
+        self.proc = None
+
+    def _finish(self, crashed=False, stopped=False):
+        self.running = False
+        self._kill()
+        while not self.lines.empty():   # pick up the score line if it arrived at the very end
+            m = re.search(r"glmark2 Score:\s*(\d+)", self.lines.get())
+            if m:
+                self.score = int(m.group(1))
+        try:
+            os.remove(GFX_MARK)
+        except OSError:
+            pass
+        self.bar.config(value=0 if stopped else 100)
+        hot = f"Hottest {self.max_t:.0f}°C."
+        target = self.applied or self.expect
+        slow = (f" The graphics chip only reached {self.max_clk:.0f} of {target} MHz, so it was held back "
+                "(heat or power)." if self.max_clk and self.max_clk < target - 25 else "")
+        score = f" Score: {self.score}." if self.score else ""
+        if stopped:
+            text, color, ok = "Stopped. No verdict.", C["dim"], None
+        elif crashed:
+            why = f" ({self.errors[-1][:120]})" if self.errors else ""
+            text, color, ok = (f"✖ FAILED: the graphics test stopped by itself at {self.setting_text}{why}. If the screen "
+                               "glitched, this graphics speed isn't stable on your board: pick a lower one and reboot."), \
+                C["red"], False
+            self.l_crash.set(C["red"])
+        elif self.seen & 0x1:
+            text, color, ok = (f"⚠ POWER PROBLEM: the supply dipped while drawing.{score} {hot} Use the official "
+                               "power supply before trusting this speed."), C["amber"], False
+        elif self.seen & 0xE or slow:
+            text, color, ok = (f"⚠ STABLE, BUT HELD BACK: no crashes, but it slowed itself down.{score} {hot}{slow} "
+                               "A higher setting won't help much until it runs cooler."), C["amber"], True
+        else:
+            text, color, ok = (f"✔ PASSED at {self.setting_text}.{score} No crashes, no throttling, "
+                               f"ran at {self.max_clk:.0f} MHz. {hot}"), C["green"], True
+        self.verdict.config(text=text, fg=color)
+        if self.score and not stopped and not crashed:
+            rows = load_gfx_scores()
+            rows.append({"when": time.strftime("%b %d %I:%M %p"), "setting": self.setting_text + f", CPU {read_oc().split(' (')[0]}",
+                         "score": self.score, "hottest": round(self.max_t)})
+            try:
+                os.makedirs(os.path.dirname(GFX_SCORES), exist_ok=True)
+                with open(GFX_SCORES, "w") as f:
+                    json.dump(rows[-30:], f)
+            except OSError:
+                pass
+            self._show_results()
+        if ok is not None:
+            self.app.log(("✔ " if ok else "✖ ") + "Graphics test: " + text.lstrip("✔✖⚠ "), ok=ok)
+
+    def stop_or_close(self):
+        if self.running:
+            self._finish(stopped=True)
+        else:
+            self._kill()
+            self.destroy()
+
+
 # ---------------------------------------------------------------- Who's Connected window
 class PeopleWindow(tk.Toplevel):
     def __init__(self, app):
@@ -2355,6 +2650,7 @@ class App(tk.Tk):
                                            command=self.act_gpu_boost)
             self.gpu_switch.pack(side="left")
         ttk.Button(prow, text="🧪 Stability test", command=self.act_stability).pack(side="right")
+        ttk.Button(prow, text="🎮 Graphics test", command=self.act_gfx_test).pack(side="right", padx=(0, 6))
 
         r = box("Remote access & startup", 1, 1)
         lr = tk.Frame(r, bg=C["panel"])
@@ -2887,7 +3183,36 @@ class App(tk.Tk):
             return
         self._stab_win = StabilityTest(self)
 
+    def act_gfx_test(self):
+        w = getattr(self, "_gfx_win", None)
+        if w is not None and w.winfo_exists():
+            w.lift()
+            return
+        self._gfx_win = GraphicsTest(self)
+
+    def _check_unfinished_gfx_test(self):
+        if not os.path.exists(GFX_MARK):
+            return
+        try:
+            with open(GFX_MARK) as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            info = {}
+        if abs(info.get("boot", 0) - psutil.boot_time()) < 5 and psutil.pid_exists(info.get("pid", -1)):
+            return   # still running in this session
+        try:
+            os.remove(GFX_MARK)
+        except OSError:
+            pass
+        setting = info.get("setting", "the graphics boost")
+        self.log(f"✖ The last graphics test (at {setting}) never finished. The Pi probably froze or restarted.", ok=False)
+        messagebox.showwarning(APP_NAME,
+            f"The last graphics test, at {setting}, never finished.\n\nThat usually means the Pi froze or restarted "
+            "while drawing, so this graphics speed isn't stable on your board. Pick a lower Graphics boost setting "
+            "on the Tools tab.", parent=self)
+
     def _check_unfinished_test(self):
+        self._check_unfinished_gfx_test()
         if not os.path.exists(STABILITY_MARK):
             return
         try:
