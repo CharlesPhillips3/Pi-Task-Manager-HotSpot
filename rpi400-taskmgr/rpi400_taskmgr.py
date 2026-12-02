@@ -290,6 +290,14 @@ def read_gpu_boost():
     return GPU_BEGIN in read_file(CFG_PATH)
 
 
+GPU_BOOST_MHZ = (910, 1000) if IS_PI5 else (500, 600)   # (normal, boosted) graphics speed for this board
+
+
+def read_cpu_keep():
+    """Mirrors the helper: Full speed is kept after restarts when CPU_KEEP=performance is set."""
+    return bool(re.search(r"^CPU_KEEP=performance$", read_file(LED_CONF), re.M))
+
+
 def listening_ports():
     try:
         return {c.laddr.port for c in psutil.net_connections("inet") if c.status == psutil.CONN_LISTEN}
@@ -1573,7 +1581,7 @@ class StabilityTest(tk.Toplevel):
         oc = read_oc()
         self.speed_text = oc.replace(" (overclocked)", "")
         self.setting.config(text=f"Testing the current setting: {oc}"
-                                 + (" · graphics boost on" if IS_PI5 and read_gpu_boost() else ""))
+                                 + (" · graphics boost on" if read_gpu_boost() else ""))
 
     def start(self):
         if self.running:
@@ -2311,6 +2319,10 @@ class App(tk.Tk):
                           ("performance", "🚀 Full speed")):
             ttk.Radiobutton(p, text=text, value=val, variable=self.gov_var,
                             command=self.act_governor).pack(anchor="w", padx=14)
+        self.keep_var = tk.BooleanVar(value=read_cpu_keep())
+        self._keep_touched = 0.0
+        ttk.Checkbutton(p, text="Keep Full speed after restarts", variable=self.keep_var,
+                        command=self.act_cpu_keep).pack(anchor="w", padx=34)
         tk.Label(p, text="Overclock (applies after a reboot)", bg=C["panel"], fg=C["dim"],
                  font=FONT_S).pack(anchor="w", padx=10, pady=(8, 2))
         ocr = tk.Frame(p, bg=C["panel"])
@@ -2322,9 +2334,9 @@ class App(tk.Tk):
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
         prow.pack(fill="x", padx=10, pady=(2, 8))
-        if IS_PI5:
-            self.gpu_switch = ToggleSwitch(prow, "Graphics boost", read_gpu_boost(), command=self.act_gpu_boost)
-            self.gpu_switch.pack(side="left")
+        self.gpu_switch = ToggleSwitch(prow, f"Graphics boost ({GPU_BOOST_MHZ[1]} MHz)", read_gpu_boost(),
+                                       command=self.act_gpu_boost)
+        self.gpu_switch.pack(side="left")
         ttk.Button(prow, text="🧪 Stability test", command=self.act_stability).pack(side="right")
 
         r = box("Remote access & startup", 1, 1)
@@ -2767,7 +2779,22 @@ class App(tk.Tk):
     def act_governor(self):
         self._gov_touched = time.time()
         g = self.gov_var.get()
+        if g != "performance" and self.keep_var.get():
+            self.keep_var.set(False)   # the helper stops keeping Full speed when another mode is picked
+            self._keep_touched = time.time()
         self.run_action(f"CPU mode → {g}", lambda: run_helper("gov", g))
+
+    def act_cpu_keep(self):
+        on = self.keep_var.get()
+        self._keep_touched = self._gov_touched = time.time()
+        if on:
+            self.gov_var.set("performance")
+
+        def done(rc):
+            if rc != 0:
+                self.keep_var.set(read_cpu_keep())
+        self.run_action("Keep Full speed after restarts: " + ("ON" if on else "OFF"),
+                        lambda: run_helper("gov-keep", "on" if on else "off"), on_done=done)
 
     def act_vpn(self, on):
         vpn = self.slow.get().get("vpn") or {}
@@ -2815,7 +2842,7 @@ class App(tk.Tk):
             self.gpu_switch.set(read_gpu_boost())
             if rc == 0 and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
                 run_helper("reboot")
-        self.run_action("Graphics boost " + ("on (1000 MHz)" if on else "off"),
+        self.run_action("Graphics boost " + (f"on ({GPU_BOOST_MHZ[1]} MHz)" if on else f"off ({GPU_BOOST_MHZ[0]} MHz)"),
                         lambda: run_helper("gpu-boost", "on" if on else "off"), on_done=done)
 
     def act_stability(self):
@@ -3339,12 +3366,14 @@ class App(tk.Tk):
             else:
                 text, col = "Off. You're still signed in, so switching on is instant.", C["dim"]
             self.vpn_info.config(text=text, fg=col)
-        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + (" · graphics boost" if IS_PI5 and read_gpu_boost() else ""))
+        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + (" · graphics boost" if read_gpu_boost() else ""))
         gov = sd.get("governor")
         if gov == "schedutil":
             gov = "ondemand"  # both count as "Balanced"
         if gov and time.time() - self._gov_touched > 6 and self.gov_var.get() != gov:
             self.gov_var.set(gov)
+        if time.time() - self._keep_touched > 6 and self.keep_var.get() != read_cpu_keep():
+            self.keep_var.set(read_cpu_keep())
 
 
 def pair_window():

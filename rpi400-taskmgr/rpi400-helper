@@ -62,6 +62,13 @@ set_conf() {   # set_conf KEY VALUE  (in /etc/rpi400-taskmgr.conf)
     sed -i "/^$1=/d" "$CONF"; echo "$1=$2" >> "$CONF"
 }
 
+GOV_UNIT=/etc/systemd/system/rpi400-cpumode.service
+gov_keep_off() {
+    [ -f "$CONF" ] && sed -i '/^CPU_KEEP=/d' "$CONF"
+    systemctl disable rpi400-cpumode.service >/dev/null 2>&1
+    rm -f "$GOV_UNIT"; systemctl daemon-reload 2>/dev/null
+}
+
 # Hotspot band: 2.4 GHz (bg, channel 6) reaches farther and works with every device;
 # 5 GHz (a, channel 36) is faster but shorter range, and some older devices can't see it.
 ap_band() { grep -qs '^AP_BAND=a' "$CONF" && echo a || echo bg; }
@@ -401,16 +408,27 @@ oc)
     ;;
 
 gpu-boost)
-    # Pi 5-class boards: graphics chip 910 -> 1000 MHz. Kept in its own block, independent of the CPU speed.
+    # Graphics chip speed-up, kept in its own block, independent of the CPU speed.
+    #   Pi 5 / 500 / 500+: 910 -> 1000 MHz.   Pi 4 / 400: 500 -> 600 MHz (no extra voltage needed).
+    # Placed before the overclock block, so the 2147 MHz preset's own gpu_freq=750 still wins when it's on.
     case "${2:-}" in on|off) ;; *) echo "usage: rpi400-helper gpu-boost on|off"; exit 2 ;; esac
-    is_pi5 || { echo "Graphics boost is only offered on Pi 5-class boards"; exit 1; }
+    if is_pi5; then g_on=1000; g_off=910; else g_on=600; g_off=500; fi
     cp "$CFG" "$CFG.taskmgr-backup"
     sed -i "/^${GPU_BEGIN}\$/,/^${GPU_END}\$/d" "$CFG"
     if [ "$2" = on ]; then
-        printf '%s\n[all]\ngpu_freq=1000\n%s\n' "$GPU_BEGIN" "$GPU_END" >> "$CFG"
-        echo "Graphics boost on (1000 MHz). Reboot to apply."
+        blk=$(printf '%s\n[all]\ngpu_freq=%s\n%s' "$GPU_BEGIN" "$g_on" "$GPU_END")
+        if grep -qxF "$OC_BEGIN" "$CFG"; then
+            # rebuild: copy without the old graphics block, then put the new one just before the overclock block
+            GB="$GPU_BEGIN" GE="$GPU_END" OB="$OC_BEGIN" BLK="$blk" awk \
+                '$0==ENVIRON["GB"]{skip=1} skip{if($0==ENVIRON["GE"])skip=0; next} $0==ENVIRON["OB"]{print ENVIRON["BLK"]} {print}' \
+                "$CFG.taskmgr-backup" > "$CFG.tmp" \
+                && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
+        else
+            printf '%s\n' "$blk" >> "$CFG"
+        fi
+        echo "Graphics boost on ($g_on MHz). Reboot to apply."
     else
-        echo "Graphics boost off (normal 910 MHz). Reboot to apply."
+        echo "Graphics boost off (normal $g_off MHz). Reboot to apply."
     fi
     ;;
 
@@ -421,7 +439,37 @@ gov)
     if [ "$g" = ondemand ] && ! grep -qw ondemand <<<"$avail"; then g=schedutil; fi
     grep -qw "$g" <<<"$avail" || { echo "This kernel doesn't offer '$g' (has: $avail)"; exit 1; }
     for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$g" > "$f"; done
-    echo "CPU mode set to $g (resets to normal after a reboot)"
+    if [ "$g" = performance ] && [ "$(conf_get CPU_KEEP)" = performance ]; then
+        echo "CPU mode set to Full speed (kept after restarts)"
+    else
+        [ "$(conf_get CPU_KEEP)" = performance ] && gov_keep_off   # picked another mode: stop forcing Full speed
+        echo "CPU mode set to $g (resets to normal after a reboot)"
+    fi
+    ;;
+gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
+    case "${2:-status}" in
+    on)
+        set_conf CPU_KEEP performance
+        printf '%s\n' "[Unit]" "Description=RPi400 Task Manager: keep CPU at Full speed" \
+            "After=multi-user.target raspi-config.service" "" \
+            "[Service]" "Type=simple" "ExecStart=/usr/local/bin/rpi400-helper gov-boot" "" \
+            "[Install]" "WantedBy=multi-user.target" > "$GOV_UNIT"
+        systemctl daemon-reload; systemctl enable rpi400-cpumode.service >/dev/null 2>&1
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f"; done
+        echo "Full speed is on, and will stay on after restarts."
+        ;;
+    off) gov_keep_off; echo "Full speed is no longer kept. After a restart the Pi goes back to Balanced." ;;
+    status) [ "$(conf_get CPU_KEEP)" = performance ] && echo on || echo off ;;
+    *) echo "usage: rpi400-helper gov-keep on|off|status"; exit 2 ;;
+    esac
+    ;;
+gov-boot)   # run at boot by rpi400-cpumode.service
+    [ "$(conf_get CPU_KEEP)" = performance ] || exit 0
+    # set it now, and again a minute later in case Raspberry Pi OS sets its own default after us
+    for pass in 1 2; do
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f" 2>/dev/null; done
+        [ "$pass" = 1 ] && sleep 60
+    done
     ;;
 
 kill)
@@ -797,7 +845,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac
