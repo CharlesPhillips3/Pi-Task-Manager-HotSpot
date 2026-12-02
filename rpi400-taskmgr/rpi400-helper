@@ -473,7 +473,7 @@ gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     on)
         set_conf CPU_KEEP performance
         printf '%s\n' "[Unit]" "Description=RPi400 Task Manager: keep CPU at Full speed" \
-            "After=multi-user.target raspi-config.service" "" \
+            "After=raspi-config.service" "" \
             "[Service]" "Type=simple" "ExecStart=/usr/local/bin/rpi400-helper gov-boot" "" \
             "[Install]" "WantedBy=multi-user.target" > "$GOV_UNIT"
         systemctl daemon-reload; systemctl enable rpi400-cpumode.service >/dev/null 2>&1
