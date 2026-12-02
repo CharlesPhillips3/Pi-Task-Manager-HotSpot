@@ -38,7 +38,7 @@ To remove everything: `sudo bash uninstall.sh`
 
 | Tab | What you get |
 |---|---|
-| **F1 Overview** | Gauges for CPU, clock speed, temperature, memory, swap, disk · 60-second CPU graph · per-core bars · power panel with core voltage and under-voltage / throttling lights (now and since boot) · uptime, load, disk read/write · VNC / SSH / hotspot / Tailscale lights |
+| **F1 Overview** | Gauges for CPU, CPU clock, **GPU clock** (live graphics speed, with the set maximum underneath), temperature, memory, swap, disk · 60-second CPU graph · per-core bars · power panel with core voltage and under-voltage / throttling lights (now and since boot) · uptime, load, disk read/write · VNC / SSH / hotspot / Tailscale lights |
 | **F2 Processes** | Sortable list (click headers), filter box, End task (**Del**), Force kill (**Shift+Del**) |
 | **F3 Network** | A card per interface with blinking **LINK / RX / TX lights**, speeds, totals, Wi-Fi signal · traffic graph · list of devices connected to your hotspot |
 | **F5 AI** | An on/off **AI** switch and a chat with a small AI that runs entirely on the Pi. It works offline once a model is downloaded |

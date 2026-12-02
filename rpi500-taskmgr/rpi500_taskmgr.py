@@ -684,6 +684,11 @@ class SlowPoller(threading.Thread):
         d["throttled"] = int(m.group(1), 16) if m else None
         m = re.search(r"=(\d+)", vcgen("measure_clock", "arm"))
         d["arm_hz"] = int(m.group(1)) if m else None
+        m = re.search(r"=(\d+)", vcgen("measure_clock", "v3d"))
+        d["v3d_hz"] = int(m.group(1)) if m else None
+        if not hasattr(self, "_gpu_set"):
+            self._gpu_set = gpu_freq_applied()   # what the firmware started with; changes only after a reboot
+        d["gpu_set"] = self._gpu_set
         d["governor"] = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         d["oc"] = read_oc()
         if IS_PI5:
@@ -2270,14 +2275,15 @@ class App(tk.Tk):
     def _build_overview(self, f):
         g = panel(f)
         g.pack(fill="x", padx=6, pady=(8, 6))
-        gs = 124 if IS_PI5 else 140     # Pi 5-class boards get two extra gauges
+        gs = 112 if IS_PI5 else 128     # Pi 5-class boards get two extra gauges
         self.g_cpu = Gauge(g, "CPU", size=gs)
         self.g_clk = Gauge(g, "CPU clock", unit="", vmax=2200, colored=False, size=gs)
+        self.g_gpu = Gauge(g, "GPU clock", unit="", vmax=GPU_BOOST_MHZ[-1], colored=False, size=gs)
         self.g_temp = Gauge(g, "Temperature", unit="°C", vmax=85, warn=65, crit=80, size=gs)
         self.g_ram = Gauge(g, "Memory", warn=75, crit=90, size=gs)
         self.g_swap = Gauge(g, "Swap", warn=50, crit=80, size=gs)
         self.g_disk = Gauge(g, "Disk  /", warn=80, crit=92, size=gs)
-        gauges = [self.g_cpu, self.g_clk, self.g_temp, self.g_ram, self.g_swap, self.g_disk]
+        gauges = [self.g_cpu, self.g_clk, self.g_gpu, self.g_temp, self.g_ram, self.g_swap, self.g_disk]
         if IS_PI5:
             self.g_vin = Gauge(g, "Input voltage", unit="V", vmin=4.5, vmax=5.3, low=(4.95, 4.8), size=gs)
             self.g_pwr = Gauge(g, "Power draw", unit="W", vmax=25, warn=15, crit=21, size=gs)
@@ -3521,6 +3527,13 @@ class App(tk.Tk):
                 self.g_clk.vmax = max(fr.max, 1000)
             self.g_clk.set(fr.current, text=f"{fr.current:.0f}",
                            sub=f"max {fr.max:.0f}" if fr.max else "MHz")
+        g_hz, g_set = sd.get("v3d_hz"), sd.get("gpu_set")
+        if g_set:
+            self.g_gpu.vmax = max(g_set, 100)
+        if g_hz:
+            self.g_gpu.set(g_hz / 1e6, text=f"{g_hz / 1e6:.0f}", sub=f"max {g_set}" if g_set else "MHz")
+        else:
+            self.g_gpu.set(None, sub="no reading" if HAS_VCGEN else "vcgencmd not found")
         t = cpu_temp()
         self.g_temp.set(t, sub="limit 80°C" if t is not None else "")
 

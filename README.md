@@ -17,7 +17,7 @@ Use one edition per Pi. **Update everything** removes any other edition it finds
 ## What's in it
 
 - **Top bar:** the Pi's username and address, people on the hotspot, and link lights for every network connection
-- **Overview:** gauges for CPU, clock speed, temperature, memory, swap and disk (plus input voltage and power draw on the Pi 500+), a CPU graph, per-core bars, and power, under-voltage and throttling lights
+- **Overview:** gauges for CPU, CPU clock, GPU clock, temperature, memory, swap and disk (plus input voltage and power draw on the Pi 500+), a CPU graph, per-core bars, and power, under-voltage and throttling lights
 - **Processes:** a sortable, filterable list with End task and Force kill
 - **Network:** link and traffic lights for each connection, speeds, and the devices on your hotspot
 - **Tools:**
