@@ -21,7 +21,9 @@ fi
 
 USER_NAME="${SUDO_USER:-}"
 if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ]; then
-    USER_NAME="$(getent passwd 1000 | cut -d: -f1)"
+    # not run with sudo: use whoever is logged in on the desktop or console, then the first normal user
+    USER_NAME="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3!="root" && $3!="lightdm"{print $3; exit}')"
+    [ -n "$USER_NAME" ] || USER_NAME="$(getent passwd 1000 | cut -d: -f1)"
 fi
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 WIFI_COUNTRY="${WIFI_COUNTRY:-US}"
@@ -109,7 +111,14 @@ step "Turning on VNC (port 5900) for headless remote access"
 if command -v raspi-config >/dev/null; then
     raspi-config nonint do_vnc 0 && echo "   VNC enabled"
     if [ "${SKIP_AUTOLOGIN:-0}" != 1 ]; then
-        raspi-config nonint do_boot_behaviour B4 && echo "   Boots straight into the desktop (needed for VNC with no monitor)"
+        # raspi-config picks the auto-login user from SUDO_USER, so tell it who we're installing for.
+        # Leave it alone if the desktop already logs in by itself (an update must never change who logs in).
+        if grep -qsE '^autologin-user=.+' /etc/lightdm/lightdm.conf; then
+            echo "   Desktop auto-login already set ($(sed -n 's/^autologin-user=//p' /etc/lightdm/lightdm.conf | tail -1)), left as is"
+        else
+            SUDO_USER="$USER_NAME" raspi-config nonint do_boot_behaviour B4 \
+                && echo "   Boots straight into the desktop as $USER_NAME (needed for VNC with no monitor)"
+        fi
     fi
     raspi-config nonint do_vnc_resolution "$VNC_RESOLUTION" >/dev/null 2>&1 \
         && echo "   Headless screen size: $VNC_RESOLUTION" || true
