@@ -287,6 +287,16 @@ def read_oc():
     return "Stock"
 
 
+def read_oc_prof():
+    """The overclock preset config.txt is set to ("stock", "2600", ...), or None for a custom speed."""
+    txt = read_file(CFG_PATH)
+    m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
+    if m:
+        f = re.search(r"arm_freq=(\d+)", m.group(1))
+        return f.group(1) if f and f.group(1) in OC_STAGE else None
+    return None if re.search(r"^\s*arm_freq\s*=", txt, re.M) else "stock"
+
+
 GPU_BEGIN = OC_BEGIN.replace("overclock", "graphics boost")
 GPU_END = OC_END.replace("overclock", "graphics boost")
 STABILITY_MARK = os.path.expanduser("~/.config/rpi400-taskmgr/stability-running.json")
@@ -2282,6 +2292,9 @@ def apply_style(root):
     s.map("TButton", background=[("active", "#34404d"), ("focus", "#2f3a46")])
     s.configure("Accent.TButton", background="#1d5a88")
     s.map("Accent.TButton", background=[("active", "#2a78b3"), ("focus", "#236ca0")])
+    s.configure("OC.TButton", padding=(2, 6))          # overclock presets: room for the ○ / ◉ dot
+    s.configure("OCOn.TButton", padding=(2, 6), background="#1d5a88")
+    s.map("OCOn.TButton", background=[("active", "#2a78b3"), ("focus", "#236ca0")])
     s.configure("Danger.TButton", background="#7a2630")
     s.map("Danger.TButton", background=[("active", "#9a3140"), ("focus", "#8a2c38")])
     for w in ("TCheckbutton", "TRadiobutton"):
@@ -2779,9 +2792,12 @@ class App(tk.Tk):
                  font=FONT_S).pack(anchor="w", padx=10, pady=(8, 2))
         ocr = tk.Frame(p, bg=C["panel"])
         ocr.pack(fill="x", padx=10)
-        for prof, text, full in OC_PRESETS:
-            ttk.Button(ocr, text=text, width=6, command=lambda pr=prof, t=full: self.act_overclock(pr, t)).pack(
-                side="left", expand=True, fill="x", padx=(0, 4))
+        self.oc_btns = {}   # the chosen preset shows a filled radio dot ◉ and is highlighted
+        for i, (prof, text, full) in enumerate(OC_PRESETS):
+            self.oc_btns[prof] = ttk.Button(ocr, text="○ " + text, style="OC.TButton",
+                                            command=lambda pr=prof, t=full: self.act_overclock(pr, t))
+            self.oc_btns[prof].grid(row=0, column=i, sticky="ew", padx=(0, 4 if i < len(OC_PRESETS) - 1 else 0))
+            ocr.columnconfigure(i, weight=1, uniform="oc")
         self.t_oc = tk.Label(p, text="", bg=C["panel"], fg=C["fg"], font=FONT_S, anchor="w")
         self.t_oc.pack(fill="x", padx=10, pady=(4, 2))
         prow = tk.Frame(p, bg=C["panel"])
@@ -3978,7 +3994,15 @@ class App(tk.Tk):
             else:
                 text, col = "Off. You're still signed in, so switching on is instant.", C["dim"]
             self.vpn_info.config(text=text, fg=col)
-        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + GPU_LEVEL_TEXT[read_gpu_boost()])
+        chosen = read_oc_prof()
+        for prof, text, _ in OC_PRESETS:
+            on = prof == chosen
+            self.oc_btns[prof].config(text=("◉ " if on else "○ ") + text, style="OCOn.TButton" if on else "OC.TButton")
+        fr = psutil.cpu_freq()
+        top = round(fr.max) if fr and fr.max else 0   # the speed the Pi started with
+        pending = top and chosen and (abs(top - int(chosen)) > 5 if chosen != "stock" else str(top) in OC_STAGE)
+        self.t_oc.config(text=f"Current: {sd.get('oc', '—')}" + GPU_LEVEL_TEXT[read_gpu_boost()]
+                         + (" · restart to apply" if pending else ""), fg=C["amber"] if pending else C["fg"])
         gov = sd.get("governor")
         if gov == "schedutil":
             gov = "ondemand"  # both count as "Balanced"

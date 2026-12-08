@@ -489,6 +489,8 @@ function renderTools() {
     $$('input[name=gov]').forEach(r => r.checked = r.value === g);
   }
   $("#ocNow").textContent = S.oc || "—";
+  $$("#ocBtns [data-oc]").forEach(b => { const on = b.dataset.oc === S.oc_prof;   // ◉ = the chosen preset
+    b.classList.toggle("acc", on); b.textContent = (on ? "◉ " : "○ ") + b.dataset.label; });
   const st = S.stability || {};
   $("#stSetting").textContent = "Testing: " + (S.oc || "").replace(" (overclocked)", "");
   const temps = st.temps || [];
@@ -742,7 +744,7 @@ async function poll() {
   try { INFO = await api("/api/info"); setAuth(INFO.authed); } catch (e) {}
   $("#huser").textContent = "👤 " + (INFO.user || "?");
   document.title = INFO.app || document.title;
-  $("#ocBtns").innerHTML = (INFO.oc_presets || []).map(([p, t, f]) => `<button class="btn" data-oc="${p}" data-full="${esc(f)}">${esc(t)}</button>`).join("");
+  $("#ocBtns").innerHTML = (INFO.oc_presets || []).map(([p, t, f]) => `<button class="btn" data-oc="${p}" data-full="${esc(f)}" data-label="${esc(t)}">○ ${esc(t)}</button>`).join("");
   let t = "overview"; try { t = localStorage.getItem("rz-tab") || t; } catch (e) {}
   showTab(t); poll();
   setInterval(poll, 2000);

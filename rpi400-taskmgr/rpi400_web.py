@@ -160,6 +160,16 @@ def read_oc():
     return "Stock"
 
 
+def read_oc_prof():
+    """The overclock preset config.txt is set to ("stock", "2600", ...), or None for a custom speed."""
+    txt = read_file(CFG_PATH)
+    m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
+    if m:
+        f = re.search(r"arm_freq=(\d+)", m.group(1))
+        return f.group(1) if f and f.group(1) in OC_STAGE else None
+    return None if re.search(r"^\s*arm_freq\s*=", txt, re.M) else "stock"
+
+
 def listening_ports():
     try:
         return {c.laddr.port for c in psutil.net_connections("inet") if c.status == psutil.CONN_LISTEN}
@@ -885,6 +895,7 @@ class Poller(threading.Thread):
         d["throttled"] = int(m.group(1), 16) if m else None
         d["governor"] = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         d["oc"] = read_oc()
+        d["oc_prof"] = read_oc_prof()
         d["nvme"] = nvme_card()
 
         cur = psutil.net_io_counters(pernic=True)
