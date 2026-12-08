@@ -167,6 +167,98 @@ def listening_ports():
         return set()
 
 
+# ---------------------------------------------------------------- NVMe SSD at full speed (PCIe Gen 3)
+# Same logic as the desktop app's NVMe box. "rpi400-helper nvme on" tests Gen 3 for one restart (tryboot)
+# and keeps it only if the SSD works without errors.
+IS_PI5 = _is_pi5()
+SYSFS = "/sys"
+TRYBOOT_FLAG = "/proc/device-tree/chosen/bootloader/tryboot"   # 1 while the Pi runs that one-time test boot
+
+
+def conf_get(key):
+    found = re.findall(rf"^{re.escape(key)}=(.*)$", read_file(CONF), re.M)
+    return found[-1].strip() if found else ""
+
+
+def pcie_gen(path):
+    """PCIe generation from a link-speed file ('8.0 GT/s PCIe' -> 3), 0 when unknown."""
+    m = re.match(r"\s*([\d.]+)\s*GT/s", read_file(path))
+    return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5}.get(float(m.group(1)), 0) if m else 0
+
+
+def tryboot_running():
+    try:
+        with open(TRYBOOT_FLAG, "rb") as f:
+            return int.from_bytes(f.read(4), "big") == 1
+    except (OSError, ValueError):
+        return False
+
+
+def nvme_can_test():
+    """Mirrors the helper's tryboot_ok: the bootloader can do a one-time test boot, and tryboot.txt is ours to use."""
+    d = os.path.dirname(CFG_PATH)
+    if not os.path.exists(TRYBOOT_FLAG) or re.search(r"^\s*tryboot_a_b=1", read_file(f"{d}/autoboot.txt"), re.M):
+        return False
+    return (not os.path.exists(f"{d}/tryboot.txt")
+            or OC_BEGIN.replace("overclock", "nvme full speed") in read_file(f"{d}/tryboot.txt").splitlines())
+
+
+def nvme_card():
+    """Everything the NVMe card on the Tools tab shows, or None on boards with no PCIe slot (Pi 4 / 400)."""
+    if not IS_PI5:
+        return None
+    gen = top = 0
+    model = ""
+    for c in sorted(glob.glob(f"{SYSFS}/class/nvme/nvme*")):
+        gen = pcie_gen(f"{c}/device/current_link_speed")
+        if gen:
+            top, model = pcie_gen(f"{c}/device/max_link_speed"), " ".join(read_file(f"{c}/model").split())
+            break
+    found = re.findall(r"^[ \t]*dtparam[ \t]*=.*pciex1_gen=(\d)", read_file(CFG_PATH), re.M)
+    cfg = int(found[-1]) if found else 2
+    trial, testing = conf_get("NVME_TRIAL"), tryboot_running()
+    sp = {g: conf_get(f"NVME_SPEED_G{g}") for g in (2, 3) if conf_get(f"NVME_SPEED_G{g}").isdigit()}
+    speed = f" · {sp[gen]} MB/s" if gen in sp else ""
+    if not gen:
+        v = ("", "No NVMe SSD found", "Fit an NVMe SSD in the M.2 slot (or on an M.2 HAT) to use this.", False, False)
+    elif trial and testing:
+        v = ("a", f"PCIe Gen {gen} · testing full speed…", "The Pi is testing full speed. Keep it on for about a "
+             "minute: full speed is kept only if the SSD works with no errors.", True, False)
+    elif trial:
+        v = ("a", "Restarting to test full speed…", "The Pi restarts once at full speed to test it.", True, False)
+    elif top and top < 3:
+        v = ("", f"PCIe Gen {gen} · as fast as this SSD goes", f"This SSD tops out at PCIe Gen {top}, so full speed "
+             "can't make it any faster.", cfg >= 3, cfg >= 3)
+    elif cfg >= 3 and gen >= 3:
+        v = ("g", f"PCIe Gen {gen} · full speed{speed}", "About twice as fast as normal." + (
+             f" Read speed at normal speed was {sp[2]} MB/s." if 2 in sp and 3 in sp else ""), True, True)
+    elif cfg >= 3:
+        v = ("a", f"PCIe Gen {gen} · restart to apply", "Full speed is set. Restart the Pi to switch the SSD to "
+             "PCIe Gen 3.", True, True)
+    elif gen >= 3:
+        v = ("a", f"PCIe Gen {gen} · normal after a restart", "Full speed is off. The SSD goes back to normal speed "
+             "(PCIe Gen 2) after a restart.", False, True)
+    else:
+        v = ("", f"PCIe Gen {gen} · normal speed{speed}", "Full speed (PCIe Gen 3) is about twice as fast. Raspberry "
+             "Pi doesn't certify it, so switching it on restarts the Pi once to test it, and keeps it only if the SSD "
+             "works with no errors.", False, True)
+    card = dict(zip(("color", "light", "info", "on", "usable"), v), model=model, present=bool(gen),
+                can_test=nvme_can_test())
+    r = conf_get("NVME_RESULT").split()
+    if len(r) >= 2 and r[1].isdigit() and time.time() - int(r[1]) < 7 * 86400:
+        val = r[2] if len(r) > 2 else "0"
+        words = {"kept": ("ok", "Full speed passed its test and is on." + (f" Read speed {val} MB/s." if val != "0" else "")),
+                 "failed": ("bad", "Full speed didn't work: the Pi didn't start properly at Gen 3. Nothing was changed."),
+                 "unfinished": ("warn", "The full-speed test didn't finish (the Pi restarted or froze). Nothing was changed."),
+                 "errors": ("bad", f"Full speed wasn't reliable: {val} link error(s) at Gen 3. Nothing was changed."),
+                 "lost": ("bad", "Full speed didn't work: the SSD wasn't found at Gen 3. Nothing was changed."),
+                 "nogain": ("warn", f"Full speed made no difference: the SSD stayed at Gen {val}. Nothing was changed.")}
+        if r[0] in words:
+            card["result"] = {"level": words[r[0]][0], "text": words[r[0]][1],
+                              "when": time.strftime("%b %d, %I:%M %p", time.localtime(int(r[1])))}
+    return card
+
+
 def load_ap_settings():
     """Pick up a changed hotspot name/password (the helper keeps them in /etc/rpi400-taskmgr.conf)."""
     global AP_SSID, AP_PASS
@@ -793,6 +885,7 @@ class Poller(threading.Thread):
         d["throttled"] = int(m.group(1), 16) if m else None
         d["governor"] = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         d["oc"] = read_oc()
+        d["nvme"] = nvme_card()
 
         cur = psutil.net_io_counters(pernic=True)
         stats, addrs = psutil.net_if_stats(), psutil.net_if_addrs()
@@ -963,6 +1056,10 @@ def do_action(name, a):
             return None, "bad profile"
         return JOBS.start(f"Overclock → {dict((p, f) for p, _, f in OC_PRESETS)[prof]}",
                           lambda job: run_helper("oc", prof)), None
+    if name in ("nvme-on", "nvme-off", "nvme-test"):
+        label = {"nvme-on": "NVMe full speed: on", "nvme-off": "NVMe full speed: off",
+                 "nvme-test": "SSD speed test (reads 2 GB, writes nothing)"}[name]
+        return JOBS.start(label, lambda job: run_helper("nvme", name.split("-")[1], timeout=180)), None
     if name == "kill":
         try:
             pid = int(a.get("pid"))

@@ -182,6 +182,112 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
     fi
 }
 
+# ---- NVMe SSD at full speed (PCIe Gen 3)
+# Pi 5-class boards (Pi 5, 500+, CM5) run the PCIe lane to the SSD at Gen 2 unless config.txt asks for Gen 3,
+# which roughly doubles an NVMe SSD's top speed. Raspberry Pi doesn't certify Gen 3, so "nvme on" first tries
+# it for one restart only: in tryboot mode the bootloader reads tryboot.txt instead of config.txt, for that one
+# boot. If the SSD then runs at Gen 3 with no errors, it goes into config.txt for good. If the Pi freezes,
+# unplugging it and plugging it back in starts it with the normal config.txt, so nothing has changed.
+NVME_BEGIN="# >>> rpi500-taskmgr nvme full speed >>>"
+NVME_END="# <<< rpi500-taskmgr nvme full speed <<<"
+SYSFS="${RPI500_SYSFS:-/sys}"       # overrides are for testing only
+DEVDIR="${RPI500_DEVDIR:-/dev}"
+TRYBOOT_TXT="$(dirname "$CFG")/tryboot.txt"
+NVME_UNIT=/etc/systemd/system/rpi500-nvme-check.service
+
+dt_u32() {   # a number the bootloader left in the device tree (4 raw bytes, big-endian)
+    local h; h=$(od -An -tx1 -N4 "$DT/$1" 2>/dev/null | tr -d ' \n')
+    [ "${#h}" -eq 8 ] && echo $((16#$h))
+}
+tryboot_now() { [ "$(dt_u32 chosen/bootloader/tryboot)" = 1 ]; }   # this boot is the one-time test boot
+tryboot_ok() {   # the bootloader can do a one-time test boot, and tryboot.txt is free for us to use
+    [ -e "$DT/chosen/bootloader/tryboot" ] || return 1
+    grep -qs '^[[:space:]]*tryboot_a_b=1' "$(dirname "$CFG")/autoboot.txt" && return 1   # A/B boot setup: leave it alone
+    [ ! -e "$TRYBOOT_TXT" ] || grep -qxF "$NVME_BEGIN" "$TRYBOOT_TXT"   # never overwrite someone else's tryboot.txt
+}
+nvme_pci() {   # the NVMe SSD's PCIe device folder in /sys
+    local c
+    for c in "$SYSFS"/class/nvme/nvme*; do
+        [ -r "$c/device/current_link_speed" ] && { echo "$c/device"; return 0; }
+    done
+    return 1
+}
+nvme_blk() {   # the NVMe SSD's disk, e.g. nvme0n1
+    local c n
+    for c in "$SYSFS"/class/nvme/nvme*; do
+        [ -r "$c/device/current_link_speed" ] || continue
+        n="${c##*/}n1"
+        [[ "$n" =~ ^nvme[0-9]+n1$ ]] && [ -e "$SYSFS/block/$n" ] && { echo "$n"; return 0; }
+    done
+    return 1
+}
+gts_of() { sed -n 's/^[[:space:]]*\([0-9][0-9.]*\)[[:space:]]*GT\/s.*/\1/p' "$1" 2>/dev/null | head -1; }   # "8.0 GT/s PCIe" -> 8.0
+gen_of() { case "${1:-}" in 2.5*) echo 1 ;; 5*) echo 2 ;; 8*) echo 3 ;; 16*) echo 4 ;; 32*) echo 5 ;; *) echo 0 ;; esac; }
+nvme_gen() {   # nvme_gen current_link_speed|max_link_speed — as a PCIe generation (0 = no SSD)
+    local d; d=$(nvme_pci) || { echo 0; return 0; }
+    gen_of "$(gts_of "$d/$1")"
+}
+nvme_cfg_gen() {   # the PCIe speed config.txt asks for: its last pciex1_gen= setting, or 2 (the Pi's own default)
+    local g
+    g=$(sed -n 's/^[[:space:]]*dtparam[[:space:]]*=.*pciex1_gen=\([0-9]\).*/\1/p' "$CFG" 2>/dev/null | tail -1)
+    echo "${g:-2}"
+}
+nvme_others() {   # how many pciex1_gen= settings the file has outside this app's block
+    awk -v b="$NVME_BEGIN" -v e="$NVME_END" '$0 == b { s = 1 } $0 == e { s = 0; next }
+        !s && /^[ \t]*dtparam[ \t]*=/ && /pciex1_gen=/ { n++ } END { print n + 0 }' "$1" 2>/dev/null || echo 0
+}
+nvme_cfg_with() {   # nvme_cfg_with 3|2 FILE — prints FILE set to that PCIe speed
+    # Only this app's block and pciex1_gen= settings change. A pciex1_gen= that shares a line with other
+    # settings (dtparam=pciex1,pciex1_gen=3) loses just that part, so the SSD's slot itself stays switched on.
+    awk -v b="$NVME_BEGIN" -v e="$NVME_END" '
+        $0 == b { skip = 1; next }
+        skip { if ($0 == e) skip = 0; next }
+        /^[ \t]*dtparam[ \t]*=/ && /pciex1_gen=/ {
+            v = $0; sub(/^[ \t]*dtparam[ \t]*=[ \t]*/, "", v)
+            n = split(v, p, ","); keep = ""
+            for (i = 1; i <= n; i++) if (p[i] !~ /^[ \t]*pciex1_gen=/) keep = keep (keep == "" ? "" : ",") p[i]
+            if (keep == "") print "#" $0; else print "dtparam=" keep
+            next
+        }
+        { print }' "$2"
+    [ "$1" = 3 ] && printf '%s\n[all]\ndtparam=pciex1_gen=3\n%s\n' "$NVME_BEGIN" "$NVME_END"
+    return 0
+}
+nvme_set() {   # nvme_set 3|2 — write that PCIe speed into config.txt (backup kept)
+    local n; n=$(nvme_others "$CFG")
+    cp "$CFG" "$CFG.taskmgr-backup"
+    nvme_cfg_with "$1" "$CFG.taskmgr-backup" > "$CFG.tmp" && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
+    sync   # the boot partition is FAT: make sure it's on the drive before anyone pulls the plug
+    [ "$n" -gt 0 ] && echo "Also turned off $n PCIe speed setting(s) made outside this app (by hand or with raspi-config)."
+    return 0
+}
+nvme_read_speed() {   # MB/s reading 1 GB straight off the SSD, best of two (read-only: nothing is written)
+    local b out bytes secs mbs best=0 i
+    b=$(nvme_blk) || return 1
+    for i in 1 2; do
+        out=$(LC_ALL=C dd if="$DEVDIR/$b" of=/dev/null bs=4M count=256 iflag=direct 2>&1 | tail -1)
+        bytes=${out%% *}
+        secs=$(sed -n 's/.* copied, \([0-9.]*\) s,.*/\1/p' <<<"$out")
+        [[ "$bytes" =~ ^[0-9]+$ ]] && [ -n "$secs" ] || continue
+        mbs=$(awk -v b="$bytes" -v s="$secs" 'BEGIN { if (s > 0) printf "%d", b / s / 1000000; else print 0 }')
+        [ "$mbs" -gt "$best" ] && best=$mbs
+    done
+    [ "$best" -gt 0 ] && echo "$best"
+}
+nvme_link_errors() {   # link or SSD errors the kernel has logged since this boot
+    { if [ -n "${RPI500_KLOG:-}" ]; then cat "$RPI500_KLOG"   # (override is for testing only)
+      else journalctl -k -b -q --no-pager 2>/dev/null || dmesg 2>/dev/null; fi; } |
+        grep -Eic 'PCIe Bus Error|I/O error, dev nvme|nvme[0-9]+: (I/O [0-9]+ .*timeout|.*resetting controller|.*controller is down|.*Device not ready|.*Removing after probe failure)'
+}
+nvme_result() { set_conf NVME_RESULT "$1 $(date +%s) ${2:-0}"; }   # how the last full-speed test went, for the app
+nvme_trial_end() {   # tidy up after a full-speed test (finished, failed or cancelled)
+    [ -f "$CONF" ] && sed -i '/^NVME_TRIAL=/d' "$CONF"
+    grep -qsxF "$NVME_BEGIN" "$TRYBOOT_TXT" && rm -f "$TRYBOOT_TXT"
+    systemctl disable rpi500-nvme-check.service >/dev/null 2>&1
+    rm -f "$NVME_UNIT"; systemctl daemon-reload >/dev/null 2>&1
+    return 0
+}
+
 case "${1:-}" in
 dropcaches)
     before=$(mem_avail_mb)
@@ -886,11 +992,109 @@ update)   # update start | run USER | status — update everything on the Pi
     esac
     ;;
 
+nvme)   # nvme status | on | off | test — the NVMe SSD at full speed (PCIe Gen 3)
+    case "${2:-status}" in
+    status)
+        d=$(nvme_pci) || { echo "No NVMe SSD found."; exit 0; }
+        echo "NVMe SSD:     $(tr -s ' ' < "${d%/device}/model" 2>/dev/null | sed 's/ *$//')"
+        echo "Link now:     PCIe Gen $(nvme_gen current_link_speed) ($(gts_of "$d/current_link_speed") GT/s)"
+        echo "SSD's best:   PCIe Gen $(nvme_gen max_link_speed)"
+        g=$(nvme_cfg_gen)
+        echo "config.txt:   PCIe Gen $g ($([ "$g" -ge 3 ] && echo "full speed" || echo "normal speed"))"
+        [ -n "$(conf_get NVME_TRIAL)" ] && echo "Test:         $(conf_get NVME_TRIAL)$(tryboot_now && echo ", running now")"
+        for g in 2 3; do [ -n "$(conf_get "NVME_SPEED_G$g")" ] && echo "Speed test:   $(conf_get "NVME_SPEED_G$g") MB/s at PCIe Gen $g"; done
+        read -r rc rt rv <<<"$(conf_get NVME_RESULT)"
+        [ -n "${rc:-}" ] && echo "Last test:    $rc, $(date -d "@$rt" '+%b %d at %I:%M %p' 2>/dev/null)$([ "${rv:-0}" != 0 ] && echo " ($rv)")"
+        exit 0
+        ;;
+    on)   # on [now] — "now" skips the test restart and writes it straight into config.txt
+        is_pi5 || { echo "NVMe full speed needs a Pi 5, Pi 500+ or Compute Module 5."; exit 1; }
+        nvme_pci >/dev/null || { echo "No NVMe SSD found on this Pi."; exit 1; }
+        mx=$(nvme_gen max_link_speed)
+        if [ "$mx" -gt 0 ] && [ "$mx" -lt 3 ]; then
+            echo "This SSD's top speed is PCIe Gen $mx, so it already runs as fast as it can."; exit 1
+        fi
+        if [ "$(nvme_cfg_gen)" -ge 3 ]; then
+            if [ "$(nvme_gen current_link_speed)" -ge 3 ]; then echo "Full speed is already on (PCIe Gen 3)."
+            else echo "Full speed is already set in config.txt. Reboot to apply."; fi
+            exit 0
+        fi
+        if [ "${3:-}" != now ] && tryboot_ok; then
+            { echo "# Made by RPi500+ Task Manager for a one-time NVMe full-speed test. Safe to delete."
+              nvme_cfg_with 3 "$CFG"; } > "$TRYBOOT_TXT"
+            set_conf NVME_TRIAL armed
+            sed -i '/^NVME_RESULT=/d' "$CONF"
+            printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: finish the NVMe full-speed test" \
+                "After=local-fs.target" "" "[Service]" "Type=simple" \
+                "ExecStart=/usr/local/bin/rpi500-helper nvme boot-check" "" \
+                "[Install]" "WantedBy=multi-user.target" > "$NVME_UNIT"
+            systemctl daemon-reload >/dev/null 2>&1
+            if ! systemctl enable rpi500-nvme-check.service >/dev/null 2>&1; then
+                nvme_trial_end; echo "Couldn't set up the test, so nothing was changed."; exit 1
+            fi
+            echo "Restarting once at full speed to test it. It's kept only if the SSD works with no errors."
+            echo "If the Pi freezes or doesn't start, unplug it and plug it back in: it starts at normal speed with nothing changed."
+            sync
+            if ! reboot "0 tryboot" >/dev/null 2>&1; then
+                nvme_trial_end; echo "Couldn't restart into the test, so nothing was changed."; exit 1
+            fi
+        else
+            nvme_set 3
+            echo "Full speed (PCIe Gen 3) saved to $CFG (backup: $CFG.taskmgr-backup). Reboot to apply."
+        fi
+        ;;
+    off)
+        [ -n "$(conf_get NVME_TRIAL)" ] && nvme_trial_end   # also cancels a test that's waiting or running
+        if [ "$(nvme_cfg_gen)" -lt 3 ] && ! grep -qxF "$NVME_BEGIN" "$CFG"; then
+            echo "Full speed is already off (normal speed, PCIe Gen 2)."
+            [ "$(nvme_gen current_link_speed)" -ge 3 ] && echo "The SSD goes back to normal speed after a reboot."
+            exit 0
+        fi
+        nvme_set 2
+        echo "Full speed is off: the SSD goes back to normal speed (PCIe Gen 2) after a reboot. Saved to $CFG (backup: $CFG.taskmgr-backup)."
+        ;;
+    test)   # read-only speed test
+        nvme_pci >/dev/null || { echo "No NVMe SSD found on this Pi."; exit 1; }
+        g=$(nvme_gen current_link_speed)
+        mbs=$(nvme_read_speed) || { echo "Couldn't read the SSD for the speed test."; exit 1; }
+        [ "$g" -ge 1 ] && set_conf "NVME_SPEED_G$g" "$mbs"
+        echo "SSD read speed: $mbs MB/s at PCIe Gen $g. (A read-only test: nothing was written to the SSD.)"
+        ;;
+    boot-check)   # run at boot by rpi500-nvme-check.service while a full-speed test is pending
+        st=$(conf_get NVME_TRIAL)
+        [ -n "$st" ] || { nvme_trial_end; exit 0; }
+        if ! tryboot_now; then
+            # Back on the normal config.txt: the test boot froze or never started, or the Pi restarted mid-test
+            if [ "$st" = booted ]; then nvme_result unfinished; else nvme_result failed; fi
+            nvme_trial_end; exit 0
+        fi
+        set_conf NVME_TRIAL booted
+        sleep "${RPI500_NVME_SETTLE:-30}"   # let the desktop finish starting first (override is for testing only)
+        [ "$(conf_get NVME_TRIAL)" = booted ] || exit 0   # switched off in the meantime
+        g=$(nvme_gen current_link_speed)
+        if [ "$g" = 0 ]; then nvme_result lost; nvme_trial_end; exit 0; fi   # the SSD vanished at Gen 3
+        if [ "$g" -lt 3 ]; then nvme_result nogain "$g"; nvme_trial_end; exit 0; fi
+        mbs=$(nvme_read_speed)   # works the link hard at full speed...
+        errs=$(nvme_link_errors)  # ...then looks for any trouble since boot
+        [ "$(conf_get NVME_TRIAL)" = booted ] || exit 0
+        if [ "${errs:-0}" -gt 0 ]; then
+            nvme_result errors "$errs"
+        else
+            nvme_set 3 >/dev/null
+            [ -n "$mbs" ] && set_conf NVME_SPEED_G3 "$mbs"
+            nvme_result kept "${mbs:-0}"
+        fi
+        nvme_trial_end
+        ;;
+    *) echo "usage: rpi500-helper nvme status|on|off|test"; exit 2 ;;
+    esac
+    ;;
+
 reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi500-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi500-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

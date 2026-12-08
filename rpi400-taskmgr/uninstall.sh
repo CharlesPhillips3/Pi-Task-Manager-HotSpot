@@ -1,7 +1,7 @@
 #!/bin/bash
 # Removes RPi400 Task Manager.   Run:  sudo bash uninstall.sh
-# Leaves VNC, desktop auto-login and any overclock alone (change those in raspi-config
-# or with the Stock button in the app before uninstalling).
+# Leaves VNC, desktop auto-login, any overclock and NVMe full speed alone (change those in raspi-config
+# or with the Stock button / NVMe switch in the app before uninstalling).
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo:  sudo bash uninstall.sh"; exit 1; }
 USER_NAME="${SUDO_USER:-$(getent passwd 1000 | cut -d: -f1)}"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
@@ -13,6 +13,11 @@ rm -f "$USER_HOME/.config/rpi400-taskmgr/web-password.json"
 rm -f /etc/NetworkManager/dispatcher.d/90-rpi400-led /etc/rpi400-taskmgr.conf
 systemctl disable --now rpi400-cpumode.service 2>/dev/null
 rm -f /etc/systemd/system/rpi400-cpumode.service
+systemctl disable --now rpi400-nvme-check.service 2>/dev/null   # only there while an NVMe full-speed test is pending
+rm -f /etc/systemd/system/rpi400-nvme-check.service
+for f in /boot/firmware/tryboot.txt /boot/tryboot.txt; do
+    grep -qsxF "# >>> rpi400-taskmgr nvme full speed >>>" "$f" && rm -f "$f"   # ours, from a test that never ran
+done
 systemctl disable --now rpi400-fallback-ap.service 2>/dev/null
 rm -f /etc/systemd/system/rpi400-fallback-ap.service
 systemctl daemon-reload

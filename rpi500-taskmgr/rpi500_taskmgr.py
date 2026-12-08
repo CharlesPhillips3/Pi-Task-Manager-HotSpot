@@ -9,7 +9,7 @@ Tabs
   F2 Processes  - sortable list, filter, end task / force kill
   F3 Network    - link / RX / TX lights per interface, speeds, hotspot clients
   F4 Tools      - clean memory, Bluetooth rescue & pairing, hotspot + QR,
-                  CPU mode (battery saver), overclock presets, VNC, startup
+                  CPU mode (battery saver), overclock presets, NVMe SSD full speed, VNC, startup
 
 Anything that needs root goes through /usr/local/bin/rpi500-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -311,6 +311,120 @@ GPU_LEVEL_TEXT = {0: "", 1: " · graphics stage 1", 2: " · graphics stage 2", 3
 def read_cpu_keep():
     """Mirrors the helper: Full speed is kept after restarts when CPU_KEEP=performance is set."""
     return bool(re.search(r"^CPU_KEEP=performance$", read_file(LED_CONF), re.M))
+
+
+# ---------------------------------------------------------------- NVMe SSD at full speed (PCIe Gen 3)
+# The helper's "nvme on" tests Gen 3 for one restart (tryboot) and keeps it only if the SSD works without errors.
+SYSFS = "/sys"
+TRYBOOT_FLAG = "/proc/device-tree/chosen/bootloader/tryboot"   # 1 while the Pi runs that one-time test boot
+NVME_BEGIN = OC_BEGIN.replace("overclock", "nvme full speed")
+
+
+def conf_get(key):
+    """A setting the root helper keeps in /etc/rpi500-taskmgr.conf ('' when it isn't set)."""
+    found = re.findall(rf"^{re.escape(key)}=(.*)$", read_file(LED_CONF), re.M)
+    return found[-1].strip() if found else ""
+
+
+def nvme_can_test():
+    """Mirrors the helper's tryboot_ok: the bootloader can do a one-time test boot, and tryboot.txt is ours to use."""
+    d = os.path.dirname(CFG_PATH)
+    if not os.path.exists(TRYBOOT_FLAG) or re.search(r"^\s*tryboot_a_b=1", read_file(f"{d}/autoboot.txt"), re.M):
+        return False
+    return not os.path.exists(f"{d}/tryboot.txt") or NVME_BEGIN in read_file(f"{d}/tryboot.txt").splitlines()
+
+
+def pcie_gen(path):
+    """PCIe generation from a link-speed file ('8.0 GT/s PCIe' -> 3), 0 when unknown."""
+    m = re.match(r"\s*([\d.]+)\s*GT/s", read_file(path))
+    return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5}.get(float(m.group(1)), 0) if m else 0
+
+
+def nvme_status():
+    """The NVMe SSD, its PCIe link and the full-speed setting. None on boards with no PCIe slot (Pi 4 / 400)."""
+    if not IS_PI5:
+        return None
+    s = {"present": False, "gen": 0, "max_gen": 0, "model": "", "size": 0}
+    for c in sorted(glob.glob(f"{SYSFS}/class/nvme/nvme*")):
+        gen = pcie_gen(f"{c}/device/current_link_speed")
+        if not gen:
+            continue
+        size = read_file(f"{SYSFS}/block/{os.path.basename(c)}n1/size", "0")
+        s.update(present=True, gen=gen, max_gen=pcie_gen(f"{c}/device/max_link_speed"),
+                 model=" ".join(read_file(f"{c}/model").split()), size=int(size) * 512 if size.isdigit() else 0)
+        break
+    found = re.findall(r"^[ \t]*dtparam[ \t]*=.*pciex1_gen=(\d)", read_file(CFG_PATH), re.M)
+    s["cfg_gen"] = int(found[-1]) if found else 2      # what config.txt asks for (Gen 2 is the Pi's default)
+    s["trial"] = conf_get("NVME_TRIAL")                 # "armed" = restarting into the test, "booted" = testing
+    s["testing"] = read_be_u32(TRYBOOT_FLAG) == 1
+    s["speeds"] = {g: conf_get(f"NVME_SPEED_G{g}") for g in (2, 3) if conf_get(f"NVME_SPEED_G{g}").isdigit()}
+    r = conf_get("NVME_RESULT").split()                 # how the last test went: code, time, number
+    s["result"] = (r[0], r[1], r[2] if len(r) > 2 else "0") if len(r) >= 2 else None
+    return s
+
+
+def nvme_view(s):
+    """What the NVMe box shows: (light colour, short status, a sentence about it, switch on, switch usable).
+    The status is short so the box fits under Bluetooth; the sentence goes to the log and the web page."""
+    if not s or not s["present"]:
+        return (None, "no SSD found", "No NVMe SSD found. Fit one in the M.2 slot (or on an M.2 HAT) to use this.",
+                False, False)
+    gen, cfg, top, sp = s["gen"], s["cfg_gen"], s["max_gen"], s["speeds"]
+    speed = f" · {sp[gen]} MB/s" if gen in sp else ""   # from the last speed test at this speed
+    if s["trial"] and s["testing"]:
+        return (C["amber"], f"Gen {gen} · testing…", "The Pi is testing full speed. Keep it on for about a minute: "
+                "you'll get a message when it's done.", True, False)
+    if s["trial"]:
+        return (C["amber"], "restarting to test…", "The Pi is restarting once at full speed to test it.", True, False)
+    if top and top < 3:
+        return (None, f"Gen {gen} · SSD's top speed", f"This SSD tops out at PCIe Gen {top}, so full speed can't "
+                "make it any faster.", cfg >= 3, cfg >= 3)
+    if cfg >= 3 and gen >= 3:
+        return (C["green"], f"Gen {gen}" + (speed or " · full speed"),
+                "Full speed: the SSD runs at PCIe Gen 3, about twice as fast as normal.", True, True)
+    if cfg >= 3:
+        return (C["amber"], f"Gen {gen} · restart to apply",
+                "Full speed is set. Restart the Pi to switch the SSD to PCIe Gen 3.", True, True)
+    if gen >= 3:
+        return (C["amber"], f"Gen {gen} · off after restart",
+                "Full speed is off. The SSD goes back to normal speed (PCIe Gen 2) after a restart.", False, True)
+    return (None, f"Gen {gen}" + (speed or " · normal speed"), "Normal speed (PCIe Gen 2). Full speed is about twice "
+            "as fast: switching it on restarts the Pi once to test it.", False, True)
+
+
+def nvme_result_text(s):
+    """(good news?, title, message) about the last full-speed test, or None."""
+    r = s.get("result") if s else None
+    if not r:
+        return None
+    code, val, before = r[0], r[2], s["speeds"].get(2)
+    if code == "kept":
+        speed = (f"\n\nRead speed: {before} MB/s before, {val} MB/s now." if before and val != "0" else
+                 f"\n\nRead speed: {val} MB/s." if val != "0" else "")
+        return (True, "NVMe full speed is on",
+                "Full speed passed its test. The SSD now runs at PCIe Gen 3 (up to about twice as fast) and "
+                "stays that way after restarts." + speed)
+    if code == "failed":
+        return (False, "Full speed didn't work",
+                "The Pi didn't start properly at full speed, so it went back to normal speed. Nothing was changed."
+                "\n\nSome boards and SSDs aren't reliable at PCIe Gen 3. Your SSD is fine at normal speed.")
+    if code == "unfinished":
+        return (False, "The full-speed test didn't finish",
+                "The Pi restarted or froze during the test, so it's back at normal speed and nothing was changed."
+                "\n\nYou can switch full speed on again to retry. If it freezes again, keep normal speed.")
+    if code == "errors":
+        return (False, "Full speed wasn't reliable",
+                f"At full speed the SSD's connection reported {val} error{'' if val == '1' else 's'}, so it isn't "
+                "reliable on this Pi. It's back at normal speed and nothing was changed.")
+    if code == "lost":
+        return (False, "Full speed didn't work",
+                "At full speed the Pi couldn't find the SSD at all, so it went back to normal speed. "
+                "Nothing was changed.")
+    if code == "nogain":
+        return (True, "Full speed made no difference",
+                f"Your SSD stayed at PCIe Gen {val} even when the Pi asked for Gen 3, so there's nothing to gain. "
+                "Nothing was changed.")
+    return None
 
 
 def listening_ports():
@@ -698,6 +812,7 @@ class SlowPoller(threading.Thread):
         d["governor"] = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         d["oc"] = read_oc()
         if IS_PI5:
+            d["nvme"] = nvme_status()
             d["vin"], d["watts"] = pmic_power()
             if not hasattr(self, "_psu_ma"):
                 self._psu_ma = read_be_u32("/proc/device-tree/chosen/power/max_current")
@@ -2555,13 +2670,37 @@ class App(tk.Tk):
                                   font=FONT_S, anchor="w", justify="left", wraplength=300)
         self.t_version.pack(fill="x", padx=10, pady=(4, 8))
 
-        b = box("Bluetooth", 0, 1)
+        if IS_PI5:   # Pi 5-class boards: Bluetooth shares the middle column with the NVMe SSD box
+            col = tk.Frame(grid, bg=C["bg"])
+            col.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=(0, 6))
+            b = panel(col)
+            b.pack(fill="x")
+            heading(b, "Bluetooth").pack(fill="x", padx=10, pady=(8, 4))
+        else:
+            b = box("Bluetooth", 0, 1)
         ttk.Button(b, text="🛟  Rescue Bluetooth   (Ctrl+B)", style="Accent.TButton",
                    command=self.act_bt_rescue).pack(fill="x", padx=10)
         ttk.Button(b, text="➕  Scan & pair a device   (Ctrl+Alt+B)", command=self.act_bt_pair).pack(
             fill="x", padx=10, pady=(6, 0))
         note(b, "Rescue restarts Bluetooth and reconnects your paired mouse/keyboard. "
                 "Lost your mouse? Ctrl+Alt+B opens pairing from anywhere, keyboard only.")
+        if IS_PI5:   # NVMe SSD at full speed (PCIe Gen 3); compact, so the row keeps its height
+            n = panel(col)
+            n.pack(fill="both", expand=True, pady=(6, 0))
+            top = tk.Frame(n, bg=C["panel"])
+            top.pack(fill="x", padx=(10, 4), pady=(8, 2))
+            tk.Label(top, text="NVMe SSD speed", bg=C["panel"], fg=C["accent"], font=FONT_B).pack(side="left")
+            self.t_nvme = Light(top, "")
+            self.t_nvme.pack(side="right")
+            nr = tk.Frame(n, bg=C["panel"])
+            nr.pack(fill="x", padx=10, pady=(2, 8))
+            self.nvme_switch = ToggleSwitch(nr, "Full speed (Gen 3)", False, command=self.act_nvme)
+            self.nvme_switch.pack(side="left")
+            self.nvme_test_btn = ttk.Button(nr, text="⏱ Speed test", command=self.act_nvme_test)
+            self.nvme_test_btn.pack(side="right")
+            self._nvme_busy = 0.0
+            self._nvme_testing = False
+            self._nvme_seen = load_settings().get("nvme_result_seen")
 
         h = box("Wi-Fi hotspot", 0, 2, rowspan=2)
         top = tk.Frame(h, bg=C["panel"])
@@ -3193,6 +3332,95 @@ class App(tk.Tk):
         self.run_action("Graphics boost " + (f"on ({GPU_BOOST_MHZ[1]} MHz)" if on else f"off ({GPU_BOOST_MHZ[0]} MHz)"),
                         lambda: run_helper("gpu-boost", "1" if on else "off"), on_done=done)
 
+    def act_nvme(self, on):
+        """NVMe SSD full speed (PCIe Gen 3) on or off."""
+        s = nvme_status()
+        _, _, info, now_on, usable = nvme_view(s)
+        if not usable:   # no SSD, a test already under way, or an SSD that can't go faster
+            self.nvme_switch.set(now_on)
+            self.log(info)
+            return
+        self._nvme_busy = time.time() + 8
+        if on:
+            trial = nvme_can_test()
+            msg = ("Run the NVMe SSD at full speed (PCIe Gen 3)?\n\nThat roughly doubles how fast it can read and "
+                   "write. Raspberry Pi doesn't certify Gen 3 (some boards and SSDs aren't reliable at it), so ")
+            if trial:
+                msg += ("the Pi tests it first:\n\n"
+                        "• It restarts now, once, at full speed. Save your work first.\n"
+                        "• About 30 seconds after the desktop is back, it checks the SSD and keeps full speed only "
+                        "if there were no errors. You'll get a message either way.\n"
+                        "• If the Pi freezes or doesn't start, unplug it and plug it back in. It starts at normal "
+                        "speed with nothing changed.\n\nRestart now and test it?")
+            else:
+                msg += ("after the reboot, use the Pi for a while. If it freezes or won't start, put the SSD in another "
+                        "computer and delete the lines between the 'rpi500-taskmgr nvme full speed' markers at the "
+                        f"end of config.txt.\n\nThis edits {CFG_PATH} (a backup is kept). Save it?")
+            if not messagebox.askyesno(APP_NAME, msg, parent=self):
+                self._nvme_busy = 0.0
+                self.nvme_switch.set(False)
+                return
+
+            def done(rc):
+                self._nvme_busy = 0.0
+                st = nvme_status() or {}
+                if rc == 0 and not st.get("trial") and st.get("cfg_gen", 2) >= 3 and st.get("gen", 0) < 3 \
+                        and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
+                    run_helper("reboot")
+            self.run_action("NVMe full speed: " + ("restarting once to test it" if trial else "on"),
+                            lambda: run_helper("nvme", "on", timeout=60), on_done=done)
+        else:
+            if not messagebox.askyesno(APP_NAME, "Put the NVMe SSD back to normal speed (PCIe Gen 2)?\n\n"
+                                       f"This edits {CFG_PATH} (a backup is kept) and takes effect after a reboot.",
+                                       parent=self):
+                self._nvme_busy = 0.0
+                self.nvme_switch.set(True)
+                return
+
+            def done(rc):
+                self._nvme_busy = 0.0
+                if rc == 0 and (nvme_status() or {}).get("gen", 0) >= 3 \
+                        and messagebox.askyesno(APP_NAME, "Saved. Reboot now to apply it?", parent=self):
+                    run_helper("reboot")
+            self.run_action("NVMe full speed: off", lambda: run_helper("nvme", "off"), on_done=done)
+
+    def act_nvme_test(self):
+        if self._nvme_testing:
+            return
+        if not (nvme_status() or {}).get("present"):
+            self.log("No NVMe SSD found, so there's nothing to test.", ok=False)
+            return
+        self._nvme_testing = True
+        self.nvme_test_btn.state(["disabled"])
+
+        def done(rc):
+            self._nvme_testing = False
+            self.nvme_test_btn.state(["!disabled"])
+        self.run_action("SSD speed test (reads 2 GB from the SSD, writes nothing)",
+                        lambda: run_helper("nvme", "test", timeout=180), on_done=done)
+
+    def _update_nvme(self, sd):
+        if not IS_PI5 or "nvme" not in sd:
+            return
+        s = sd["nvme"]
+        color, light, _, on, _ = nvme_view(s)
+        self.t_nvme.set(color, light)
+        if time.time() > self._nvme_busy and self.nvme_switch.value != on:
+            self.nvme_switch.set(on)
+        if not self._nvme_testing:
+            self.nvme_test_btn.state(["!disabled"] if s and s["present"] else ["disabled"])
+        r = s.get("result") if s else None
+        if r and f"{r[0]} {r[1]}" != self._nvme_seen:   # a test finished: say how it went, once
+            self._nvme_seen = f"{r[0]} {r[1]}"
+            save_setting("nvme_result_seen", self._nvme_seen)
+            text = nvme_result_text(s)
+            if text and r[1].isdigit() and time.time() - int(r[1]) < 7 * 86400:
+                self.after(300, lambda t=text: self._nvme_popup(*t))
+
+    def _nvme_popup(self, good, title, msg):
+        self.log(f"{'✔' if good else '✖'} {title}. {msg.splitlines()[0]}", ok=good)
+        (messagebox.showinfo if good else messagebox.showwarning)(APP_NAME, f"{title}\n\n{msg}", parent=self)
+
     def act_stability(self):
         w = getattr(self, "_stab_win", None)
         if w is not None and w.winfo_exists():
@@ -3758,6 +3986,7 @@ class App(tk.Tk):
             self.gov_var.set(gov)
         if time.time() - self._keep_touched > 6 and self.keep_var.get() != read_cpu_keep():
             self.keep_var.set(read_cpu_keep())
+        self._update_nvme(sd)
 
 
 def pair_window():

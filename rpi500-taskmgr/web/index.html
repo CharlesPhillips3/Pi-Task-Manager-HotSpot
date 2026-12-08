@@ -73,6 +73,7 @@ input[type=text],input[type=password],select{background:var(--panel2);border:1px
 .switch input:checked+.trk{background:var(--green)}
 .switch input:checked+.trk::after{left:23px}
 .switch input:focus-visible+.trk{outline:2px solid var(--accent);outline-offset:2px}
+.switch input:disabled+.trk{opacity:.5;cursor:not-allowed}
 .seg{display:flex;flex-wrap:wrap;gap:6px}
 .seg label{background:var(--panel2);border:1px solid var(--grid);border-radius:8px;padding:8px 12px;cursor:pointer}
 .seg input{accent-color:var(--accent);margin-right:6px}
@@ -294,6 +295,16 @@ dialog::backdrop{background:#000a}
       <p class="muted" id="updLine">System, firmware, The Shelf, Tailscale and this app, in one go.</p>
       <div class="log needs-auth" id="updLog" style="display:none;max-height:260px;white-space:pre-wrap"></div>
     </div>
+    <div class="card" id="nvmeCard" style="display:none">
+      <h3>💾 NVMe SSD speed</h3>
+      <div class="small" id="nvmeLight"></div>
+      <div class="row" style="justify-content:space-between;margin-top:10px">
+        <label class="switch"><input type="checkbox" id="nvmeSw"><span class="trk"></span>Full speed (Gen 3)</label>
+        <button class="btn sm" id="nvmeTest">⏱ Speed test</button>
+      </div>
+      <p class="muted" id="nvmeInfo" style="margin-bottom:0"></p>
+      <div class="small" id="nvmeResult" style="margin-top:6px"></div>
+    </div>
     <div class="card" style="grid-column:1/-1;min-width:0">
       <h3>Activity log</h3>
       <div class="log" id="actlog"></div>
@@ -496,6 +507,7 @@ function renderTools() {
   $("#stVerdict").className = "verdict " + ({ok:"ok", warn:"warn", bad:"bad", dim:"dimc"}[st.level] || "");
   $("#stStart").disabled = !!st.running; $("#stStop").disabled = !st.running;
   renderVpn();
+  renderNvme();
   $("#actlog").innerHTML = (S.log || []).slice().reverse().map(l => `<div class="${l.ok === true ? "ok" : l.ok === false ? "bad" : ""}"><span class="t">${esc(l.t)}</span>${esc(l.text)}</div>`).join("") || '<div class="muted">Nothing yet.</div>';
 }
 let vpnBusyUntil = 0, vpnQrUrl = "";
@@ -513,6 +525,36 @@ function renderVpn() {
   $("#vpnLogin").style.display = showLogin ? "block" : "none";
   if (showLogin && vpnQrUrl !== v.auth_url) { vpnQrUrl = v.auth_url; $("#vpnQr").src = "/api/vpn-qr.svg?u=" + encodeURIComponent(v.auth_url); $("#vpnLink").href = v.auth_url; }
 }
+let nvmeBusyUntil = 0, nvmeTesting = false;
+function renderNvme() {   // NVMe SSD at full speed (PCIe Gen 3); only on Pi 5-class boards
+  const n = S.nvme;
+  $("#nvmeCard").style.display = n ? "" : "none";
+  if (!n) return;
+  $("#nvmeLight").innerHTML = dot({g:C.green, a:C.amber, r:C.red}[n.color], n.light) + (n.model ? ` <span class="muted">· ${esc(n.model)}</span>` : "");
+  if (Date.now() > nvmeBusyUntil && document.activeElement !== $("#nvmeSw")) $("#nvmeSw").checked = !!n.on;
+  $("#nvmeSw").disabled = !n.usable;
+  $("#nvmeTest").disabled = !n.present || nvmeTesting;
+  $("#nvmeInfo").textContent = n.info || "";
+  const r = n.result;
+  $("#nvmeResult").innerHTML = r ? `Last test: <span class="${r.level}">${esc(r.text)}</span> <span class="muted">${esc(r.when)}</span>` : "";
+}
+$("#nvmeSw").onchange = e => {
+  const on = e.target.checked, intro = "Run the NVMe SSD at full speed (PCIe Gen 3)?\n\nThat roughly doubles how fast it can read and write. Raspberry Pi doesn't certify Gen 3 (some boards and SSDs aren't reliable at it), so ";
+  const ask = S.nvme && S.nvme.can_test === false
+    ? intro + "after the reboot, use the Pi for a while. If it freezes or won't start, put the SSD in another computer and delete the lines between the 'rpi500-taskmgr nvme full speed' markers at the end of config.txt.\n\nA backup of config.txt is kept. Save it?"
+    : intro + "the Pi tests it first:\n\n• It restarts now, once, at full speed. This page comes back in about a minute.\n• About 30 seconds after it's back, it checks the SSD and keeps full speed only if there were no errors.\n• If the Pi freezes or doesn't come back, unplug it and plug it back in. It starts at normal speed with nothing changed.\n\nRestart now and test it?";
+  if (on && !confirm(ask)) { e.target.checked = false; return; }
+  if (!on && !confirm("Put the NVMe SSD back to normal speed (PCIe Gen 2)?\n\nIt takes effect after a reboot. A backup of config.txt is kept.")) { e.target.checked = true; return; }
+  nvmeBusyUntil = Date.now() + 15000;
+  act(on ? "nvme-on" : "nvme-off", {}, "NVMe full speed: " + (on ? "on" : "off")).then(j => {
+    nvmeBusyUntil = 0;
+    if (j && j.rc === 0 && /reboot/i.test(j.out || "") && confirm("Saved. Reboot now to apply it?")) act("reboot", {}, "Reboot");
+  });
+};
+$("#nvmeTest").onclick = async () => {
+  nvmeTesting = true; renderNvme();
+  try { await act("nvme-test", {}, "SSD speed test"); } finally { nvmeTesting = false; renderNvme(); }
+};
 function fmtDur(s) { s = Math.max(0, s | 0); const m = Math.floor(s / 60); return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`; }
 
 // ---------- processes
