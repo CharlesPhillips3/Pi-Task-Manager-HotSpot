@@ -4,6 +4,35 @@
 
 A Windows-style Task Manager for the Raspberry Pi 400 (Raspberry Pi OS Bookworm or newer), with extras for taking the Pi on the road.
 
+![Overview tab](../screenshots/rpi400-overview.png)
+
+![Tools tab](../screenshots/rpi400-tools.png)
+
+<details>
+<summary>More screenshots</summary>
+
+**Graphics test**
+
+![Graphics test](../screenshots/rpi400-graphics-test.png)
+
+**Who's connected**
+
+![Who's connected](../screenshots/rpi400-whos-connected.png)
+
+**Network**
+
+![Network tab](../screenshots/rpi400-network.png)
+
+**Processes**
+
+![Processes tab](../screenshots/rpi400-processes.png)
+
+**AI**
+
+![AI tab](../screenshots/rpi400-ai.png)
+
+</details>
+
 ## Install
 
 **One line (easiest).** Open a Terminal on the Pi, paste this and press Enter:
@@ -42,7 +71,10 @@ To remove everything: `sudo bash uninstall.sh`
 | **F2 Processes** | Sortable list (click headers), filter box, End task (**Del**), Force kill (**Shift+Del**) |
 | **F3 Network** | A card per interface with blinking **LINK / RX / TX lights**, speeds, totals, Wi-Fi signal · traffic graph · list of devices connected to your hotspot |
 | **F5 AI** | An on/off **AI** switch and a chat with a small AI that runs entirely on the Pi. It works offline once a model is downloaded |
-| **F4 Tools** | Clean memory · Bluetooth rescue + pair a new device · hotspot on/off with a **join-by-QR-code**, your own name & password, and a switch so phones keep their mobile data · CPU mode (Battery saver / Balanced / Full speed, with **Keep Full speed after restarts**) · CPU overclock **Stage 1 / 2 / 3** · **Graphics boost** (Off / Stage 1 / 2 / 3) · **NVMe SSD full speed** on Pi 5-class boards · stability test · **Update everything** · VNC · **Web page** for phones & PCs · **Tailscale** (reach the Pi from anywhere) · start-at-login · reboot / shut down |
+| **F4 Tools** | Clean memory · Bluetooth rescue + pair a new device · hotspot on/off with a **join-by-QR-code**, your own name & password, and a switch so phones keep their mobile data · CPU mode (Battery saver / Balanced / Full speed, with **Keep Full speed after restarts**) · CPU overclock **Stage 1 / 2 / 3** · **Extra voltage (optional, Pi 5 / 500 / 500+).** Under the CPU stages are two boxes, **Stage 2** and **Stage 3**. Tick one if that stage freezes or fails the Stability test: the Pi then gets a little more voltage whenever it's set to that stage (Stage 2: +65 mV instead of +50, Stage 3: +75 mV instead of +60). It runs warmer, so use a fan or good cooling and the proper power supply. It can't help every board, because the firmware won't go above 1.0 V. Applies after a reboot. From a terminal: `sudo rpi400-helper oc-extra 3 on` (or `2`, `off`). The boxes don't show on a Pi 4 or 400, which already use as much as they should.
+| **F6 Web servers** | Every program on the Pi that serves a web page: its name, port, who can open it, the program and its memory · **Open** · **Turn off (Del)**, with **Keep it off after a restart** · services and containers stay listed so you can **Turn on** again. Parts of the system are shown but locked. Also a tab on the web page (after logging in). From a terminal: `sudo rpi400-helper sites list`, `sites stop PORT` |
+
+**Graphics boost** (Off / Stage 1 / 2 / 3) · **NVMe SSD full speed** on Pi 5-class boards · stability test · **Update everything** · VNC · **Web page** for phones & PCs · **Tailscale** (reach the Pi from anywhere) · start-at-login · reboot / shut down |
 
 The top bar always shows your IP addresses, a **👥 people counter** for the hotspot, and link lights for `eth0`, `wlan0` and Bluetooth, whatever tab you're on.
 

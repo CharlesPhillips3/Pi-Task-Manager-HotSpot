@@ -2,7 +2,31 @@
 
 A Windows-style Task Manager for the Raspberry Pi, with extras for taking a Pi on the road: a Wi-Fi hotspot that starts on its own, a light that blinks while it's on, a log of who connected, remote access from anywhere, and one button that keeps the whole Pi up to date.
 
-![RPi Task Manager screenshot](<RPi Task Manager - screenshot (from manual).png>)
+![RPi500+ Task Manager, Tools tab](screenshots/rpi500-tools.png)
+
+## What's new (December 2026, version 2026.12.20.2)
+
+- **Web servers tab** (F6): every web server running on the Pi, with a button to open it, turn it off, keep it off after restarts, or turn it on again. It's on the web page too.
+- **Extra voltage** (Pi 5 / 500 / 500+, optional): a box each for CPU Stage 2 and Stage 3, for a board that isn't quite stable there.
+- **NVMe SSD full speed** (Pi 500+ / Pi 5): one switch runs the SSD at PCIe Gen 3, about twice as fast. It's tested with one safe restart before it's kept, and there's a read-only speed test to see the difference.
+- **CPU overclock Stage 1 / 2 / 3** on every Pi, with a ◉ dot on the stage you've picked and an amber *restart to apply* until it's running.
+- **Graphics boost Off / Stage 1 / 2 / 3**, plus a **🎮 Graphics test** (glmark2) that scores each setting so you can see which is fastest (★ best).
+- **GPU clock gauge** on the Overview tab, next to the CPU clock.
+- **Keep Full speed after restarts** under the CPU modes.
+- **🔄 Check for app update** updates just the Task Manager, and **🔗 Install link** shows the one-line installer for setting up another Pi.
+- Update fixes the Pi's clock first, so downloads don't fail with *"Not live until…"*.
+- Only one Task Manager window opens at a time, and the installer never switches desktop auto-login to the wrong user.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Overview](screenshots/rpi500-overview.png) **Overview:** gauges incl. GPU clock, input voltage and power draw | ![Tools](screenshots/rpi500-tools.png) **Tools:** overclock stages, graphics boost, NVMe full speed, hotspot |
+| ![Graphics test](screenshots/rpi500-graphics-test.png) **Graphics test:** score each graphics boost setting | ![Who's connected](screenshots/rpi500-whos-connected.png) **Who's connected:** everyone on the hotspot, plus the visitor log |
+| ![Network](screenshots/rpi500-network.png) **Network:** link lights, traffic graph, hotspot devices | ![AI](screenshots/rpi500-ai.png) **AI:** a chat that runs on the Pi itself, even offline |
+| ![Processes](screenshots/rpi500-processes.png) **Processes:** sort, filter, end task | ![RPi400 Tools](screenshots/rpi400-tools.png) **RPi400 edition:** the same Tools tab on a Pi 400 |
+
+More screenshots for each edition are in the [`screenshots`](screenshots) folder.
 
 ## Pick your Pi
 

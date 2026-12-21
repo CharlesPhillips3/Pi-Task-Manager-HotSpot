@@ -25,6 +25,15 @@ is_pi5() { dt_read compatible 2>/dev/null | grep -q bcm2712; }   # Pi 5 / 500 / 
 volt_key() { if is_pi5; then echo over_voltage_delta; else echo over_voltage; fi; }
 oc_stage_prof() { if is_pi5; then set -- "$1" 2600 2800 3000; else set -- "$1" 1900 2000 2147; fi; eval echo "\${$(( $1 + 1 ))}"; }
 cpu_volt() { case "$1" in 1900) echo 4 ;; 2000) echo 6 ;; 2147) echo 8 ;; 2600) echo 20000 ;; 2800) echo 50000 ;; 3000) echo 60000 ;; *) echo 0 ;; esac; }
+# Extra voltage (optional, Pi 5-class boards only): a little more at Stage 2 / 3, for a board that isn't quite stable there.
+extra_on() { grep -qs "^OC_EXTRA_$1=1" "$CONF"; }
+oc_volt() { if is_pi5 && [ "$1" = 2800 ] && extra_on 2; then echo 65000
+            elif is_pi5 && [ "$1" = 3000 ] && extra_on 3; then echo 75000; else cpu_volt "$1"; fi; }
+oc_fix_volt() {   # oc_fix_volt GRAPHICS_VOLTS — the overclock block's voltage: the higher of the two needs
+    local cur v; cur=$(sed -n "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^arm_freq=\([0-9]*\).*/\1/p" "$CFG" | head -1)
+    [ -n "$cur" ] || return 0
+    v=$(oc_volt "$cur"); [ "$1" -gt "$v" ] && v=$1
+    sed -i "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^$(volt_key)=.*/$(volt_key)=$v/" "$CFG"; }
 gpu_volt() { if is_pi5; then case "$1" in 2) echo 20000 ;; 3) echo 30000 ;; *) echo 0 ;; esac
              else case "$1" in 2) echo 4 ;; 3) echo 6 ;; *) echo 0 ;; esac; fi; }
 gpu_block_volt() {   # voltage the current graphics boost block asks for (0 if none)
@@ -517,7 +526,7 @@ oc)
     if [ "$prof" != stock ]; then
         # The overclock block comes after the graphics boost block, so its voltage is the one the Pi uses:
         # take whichever is higher, what this CPU speed needs or what the graphics boost needs.
-        v=$(cpu_volt "$prof"); g=$(gpu_block_volt); [ "$g" -gt "$v" ] && v=$g
+        v=$(oc_volt "$prof"); g=$(gpu_block_volt); [ "$g" -gt "$v" ] && v=$g
         { printf '%s\n[all]\narm_freq=%s\n%s=%s\n' "$OC_BEGIN" "$prof" "$(volt_key)" "$v"
           [ "$prof" = 2147 ] && echo "gpu_freq=750"
           printf '%s\n' "$OC_END"; } >> "$CFG"
@@ -561,10 +570,19 @@ gpu-boost)
         echo "Graphics boost off (normal $g_off MHz). Reboot to apply."
     fi
     # keep the CPU overclock's voltage (which the Pi uses, being later in the file) at the higher of the two needs
-    cur=$(sed -n "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^arm_freq=\([0-9]*\).*/\1/p" "$CFG" | head -1)
-    if [ -n "$cur" ]; then
-        v=$(cpu_volt "$cur"); [ "$gv" -gt "$v" ] && v=$gv
-        sed -i "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^$(volt_key)=.*/$(volt_key)=$v/" "$CFG"
+    oc_fix_volt "$gv"
+    ;;
+
+oc-extra)   # oc-extra 2|3 on|off — a little more voltage whenever that CPU stage is used (Pi 5-class boards)
+    st="${2:-}"; sw="${3:-}"
+    case "$st:$sw" in 2:on|2:off|3:on|3:off) ;; *) echo "usage: rpi500-helper oc-extra 2|3 on|off"; exit 2 ;; esac
+    is_pi5 || { echo "Extra voltage is for the Pi 5, 500 and 500+. The Pi 4 and 400 already use as much as they should."; exit 2; }
+    if [ "$sw" = on ]; then set_conf "OC_EXTRA_$st" 1; else set_conf "OC_EXTRA_$st" 0; fi
+    if grep -qxF "$OC_BEGIN" "$CFG" && sed -n "/^${OC_BEGIN}\$/,/^${OC_END}\$/p" "$CFG" | grep -qx "arm_freq=$(oc_stage_prof "$st")"; then
+        cp "$CFG" "$CFG.taskmgr-backup"; oc_fix_volt "$(gpu_block_volt)"
+        echo "Extra voltage at Stage $st is $sw. Reboot to apply."
+    else
+        echo "Extra voltage at Stage $st is $sw. It's used when the CPU is set to Stage $st."
     fi
     ;;
 
@@ -1090,11 +1108,286 @@ nvme)   # nvme status | on | off | test — the NVMe SSD at full speed (PCIe Gen
     esac
     ;;
 
+sites)   # sites list | stop PORT [forever] | start ID | forget ID — the web servers running on this Pi
+    case "${2:-list}" in list|stop|start|forget) ;; *) echo "usage: rpi500-helper sites list|stop PORT [forever]|start ID|forget ID"; exit 2 ;; esac
+    SELF_UNIT=rpi500-web.service STATE_DIR="${RPI500_SITES_DIR:-/var/lib/rpi500-taskmgr}" CG_TEST="${RPI500_CG:-}" \
+        exec python3 -I - "${2:-list}" "${3:-}" "${4:-}" <<'PY'
+import html, json, os, pwd, re, signal, socket, ssl, subprocess, sys, time
+try:
+    import psutil
+except ImportError:
+    sys.exit("psutil is missing. Run:  sudo apt install python3-psutil")
+SELF, STATE, CG = os.environ["SELF_UNIT"], os.environ["STATE_DIR"] + "/sites-off.json", os.environ.get("CG_TEST")
+CACHE = "/run/" + SELF.split("-")[0] + "-sites.json" if not CG else os.environ["STATE_DIR"] + "/cache.json"
+# ports that are something else: they're never spoken to (a printer would print it)
+NOT_WEB = {21, 22, 23, 25, 53, 110, 111, 139, 143, 445, 515, 548, 587, 993, 995, 1883, 2049, 3306, 3389, 5353, 5432, 6379, 8883, 9100,
+           27017, *range(5900, 6064)}
+NAMES = {"ollama": "Ollama (the AI)", "cups": "Printing (CUPS)", "cupsd": "Printing (CUPS)", "jellyfin": "Jellyfin", "homeassistant": "Home Assistant",
+         "pihole-FTL": "Pi-hole", "nodered": "Node-RED", "grafana-server": "Grafana", "cockpit": "Cockpit"}
+KEEP = re.compile(r"^(systemd-.*|NetworkManager|dbus.*|ssh|sshd|lightdm|greetd|getty@.*|user@.*|docker|podman|containerd|polkit|bluetooth|wpa_supplicant)\.(service|socket)$")
+UNIT = re.compile(r"^[A-Za-z0-9:_.@\\-]+\.(service|socket)$")
+PROXY = ("docker-proxy", "rootlessport", "rootlesskit", "conmon", "slirp4netns", "pasta", "pasta.avx2")
+
+
+def run(*a, t=20):
+    try:
+        p = subprocess.run(a, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except FileNotFoundError:
+        return 127, a[0] + " isn't installed"
+    except subprocess.TimeoutExpired:
+        return 124, "it took too long"
+
+
+def as_user(user, *a):
+    """A command in somebody's own session (their services and containers)."""
+    if user in ("", "root"):
+        return a
+    uid = pwd.getpwnam(user).pw_uid
+    return ("runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", *a)
+
+
+def ctl(kind, user, *a):
+    return run(*(as_user(user, "systemctl", "--user", *a) if kind == "user" else ("systemctl", *a)), t=40)
+
+
+def load(p, d):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return d
+
+
+def save(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".new", "w") as f:
+        json.dump(d, f)
+    os.replace(p + ".new", p)
+
+
+def ask(host, port, tls):
+    """What answers at this port: (is it a web server, its title)."""
+    data = b""
+    try:
+        s = socket.create_connection((host, port), timeout=1.2)
+        with s:
+            if tls:
+                c = ssl._create_unverified_context(); s = c.wrap_socket(s)
+            s.settimeout(1.2)
+            s.sendall(f"GET / HTTP/1.0\r\nHost: localhost:{port}\r\nUser-Agent: task-manager\r\nAccept: text/html\r\n\r\n".encode())
+            end = time.time() + 2
+            while len(data) < 60000 and time.time() < end:
+                b = s.recv(8192)
+                if not b:
+                    break
+                data += b
+                if b"</title>" in data.lower() or (data[:5] != b"HTTP/" and len(data) >= 5):
+                    break
+    except (OSError, ValueError):
+        pass
+    if data[:5] != b"HTTP/":
+        return False, ""
+    if not tls and b" 400" in data[:14] and b"https" in data.lower():
+        return False, ""
+    m = re.search(rb"<title[^>]*>(.*?)</title>", data, re.S | re.I)
+    t = html.unescape(m.group(1).decode("utf-8", "replace")) if m else ""
+    t = " ".join("".join(ch if ch.isprintable() else " " for ch in t).split())
+    return True, "" if re.match(r"(?i)^(\d{3}\b|error|not found|unauthorized|forbidden|bad request|document moved|directory listing)", t) else t[:60]
+
+
+def owner(pid):
+    """(kind, service, user) that a program belongs to. Kind: system, user, or none (it was simply started)."""
+    try:
+        with open(f"{CG}/{pid}" if CG else f"/proc/{pid}/cgroup") as f:
+            path = f.read().strip().split("\n")[-1].split("::", 1)[-1]
+    except OSError:
+        return "none", "", ""
+    parts = path.strip("/").split("/")
+    m = re.search(r"/user@(\d+)\.service/", path + "/")
+    svc = next((p for p in reversed(parts) if p.endswith(".service") and not p.startswith("user@")), "")
+    if m:
+        try:
+            user = pwd.getpwuid(int(m.group(1))).pw_name
+        except KeyError:
+            user = ""
+        return ("user", svc, user) if svc and user else ("none", "", "")
+    return ("system", svc, "") if svc and parts[0] == "system.slice" else ("none", "", "")
+
+
+def container(port, user):
+    """(docker or podman, the container's name, its user) that publishes this port."""
+    for tool, who in (("docker", ""), ("podman", ""), ("podman", user)):
+        if tool == "podman" and who == "" and user == "" and not os.path.isdir("/var/lib/containers"):
+            continue
+        rc, out = run(*as_user(who, tool, "ps", "--format", "{{.Names}}\t{{.Ports}}"), t=8)
+        for ln in out.split("\n") if rc == 0 else []:
+            name, _, ports = ln.partition("\t")
+            if re.search(rf":{port}->", ports) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                return tool, name, who
+    return "", "", ""
+
+
+def program(p):
+    """A short name for what is running: the script for python and the like."""
+    n, cl = p.name(), p.cmdline()
+    if re.match(r"(python|node|bash|sh|perl|ruby|java|php)", n) and len(cl) > 1:
+        if "-m" in cl[:-1]:
+            return f"{n} -m {cl[cl.index('-m') + 1]}"
+        a = next((x for x in cl[1:] if not x.startswith("-")), "")
+        if a:
+            return f"{n} {os.path.basename(a)}"
+    return n
+
+
+def look(want=None):
+    cache, fresh, seen = load(CACHE, {}), {}, {}
+    for c in psutil.net_connections("tcp"):
+        if c.status != psutil.CONN_LISTEN or not c.pid or c.pid == 1 or c.laddr.port in NOT_WEB or (want and c.laddr.port != want):
+            continue
+        seen.setdefault(c.laddr.port, []).append((c.laddr.ip, c.pid))
+    boot, out = {}, []
+    for port, who in sorted(seen.items()):
+        pid = min(p for _, p in who); ips = {i for i, _ in who}
+        try:
+            p = psutil.Process(pid); key = f"{port}:{pid}:{p.create_time():.0f}"
+            if key not in cache or (not cache[key][0] and time.time() - cache[key][3] > 60) or (cache[key][0] and not cache[key][2] and time.time() - cache[key][3] > 300):
+                ip = sorted(ips, key=lambda i: i not in ("127.0.0.1", "0.0.0.0", "::", "::1"))[0]
+                host = {"0.0.0.0": "127.0.0.1", "::": "127.0.0.1" if len(ips) < 2 else "127.0.0.1"}.get(ip, ip)
+                tls = False; ok, title = ask(host, port, False)
+                if not ok:
+                    ok, title = ask(host, port, True); tls = ok
+                cache[key] = [ok, tls, title, time.time()]
+            fresh[key] = ok, tls, title, _ = cache[key]
+            if not ok:
+                continue
+            kind, unit, user = owner(pid); prog = program(p); cname = ""; tool = ""; cuser = ""
+            if p.name() in PROXY:
+                tool, cname, cuser = container(port, p.username() if p.username() != "root" else "")
+                if cname:
+                    kind, unit, user = "container", "", cuser
+            mem, pids = 0, {x for _, x in who}
+            for q in {p, *p.children(recursive=True)} if kind != "container" else ():
+                try: mem += q.memory_info().rss
+                except psutil.Error: pass
+            if unit and (kind, user, unit) not in boot:
+                boot[kind, user, unit] = ctl(kind, user, "is-enabled", unit)[1].split("\n")[0]
+            base = re.sub(r"\.(service|socket)$", "", unit)
+            name = NAMES.get(base) or NAMES.get(p.name()) or title or cname or base or prog
+            out.append({"port": port, "tls": tls, "name": name, "program": cname and f"{cname} ({tool})" or prog, "pid": pid, "kind": kind, "unit": unit,
+                        "user": user or p.username(), "svc_user": user, "tool": tool, "container": cname, "mem": mem,
+                        "local": all(i.startswith("127.") or i == "::1" for i in ips), "self": unit == SELF,
+                        "locked": bool(KEEP.match(unit)) or (p.name() in PROXY and not cname),
+                        "boot": {"enabled": "yes", "enabled-runtime": "yes", "static": "yes", "disabled": "no"}.get(boot.get((kind, user, unit)), "")})
+        except (psutil.Error, OSError, KeyError):
+            continue
+    if not want:
+        try: save(CACHE, fresh)
+        except OSError: pass
+    return out
+
+
+def triggers(kind, user, unit):
+    """What would start it again by itself when somebody connects (cups.socket and the like)."""
+    out = ctl(kind, user, "show", "-p", "TriggeredBy", "--value", unit)[1].split()
+    return [u for u in out if re.fullmatch(r"[A-Za-z0-9:_.@\\-]+\.(socket|path|timer)", u)]
+
+
+def listening(port):
+    return {c.pid for c in psutil.net_connections("tcp") if c.status == psutil.CONN_LISTEN and c.laddr.port == port}
+
+
+def wait_closed(port, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if not listening(port):
+            return True
+        time.sleep(0.2)
+    return not listening(port)
+
+
+def stop(port, forever):
+    s = next(iter(look(port)), None)
+    if not s:
+        sys.exit(f"Nothing with a web page is running at port {port} any more.")
+    if s["locked"]:
+        sys.exit(f"{s['name']} is part of the system, so it can't be turned off here.")
+    off = load(STATE, {}); rec = {k: s[k] for k in ("port", "tls", "name", "program", "kind", "unit", "svc_user", "tool", "container")}
+    rec["boot_off"] = False; trig = []
+    if s["kind"] in ("system", "user"):
+        if not UNIT.match(s["unit"]):
+            sys.exit("That service has a name I can't use.")
+        trig = triggers(s["kind"], s["svc_user"], s["unit"])
+        rc, out = ctl(s["kind"], s["svc_user"], "stop", *trig, s["unit"])
+        if rc:
+            sys.exit(f"{s['name']} didn't turn off: {out[-200:]}")
+        if forever and s["boot"] == "yes":
+            rec["boot_off"] = ctl(s["kind"], s["svc_user"], "disable", *trig, s["unit"])[0] == 0
+        rec["triggers"] = trig; ident = f"{s['kind']}-{s['svc_user']}-{s['unit']}"
+    elif s["kind"] == "container":
+        rc, out = run(*as_user(s["svc_user"], s["tool"], "stop", "-t", "8", s["container"]), t=60)
+        if rc:
+            sys.exit(f"{s['name']} didn't turn off: {out[-200:]}")
+        ident = f"{s['tool']}-{s['svc_user']}-{s['container']}"
+    else:
+        ident = ""
+        for pid in listening(port) - {None, 0, 1}:
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+        if not wait_closed(port, 4):
+            for pid in listening(port) & {s["pid"]}:
+                try: os.kill(pid, signal.SIGKILL)
+                except OSError: pass
+    if ident == "" and wait_closed(port, 3):
+        time.sleep(2.5)                             # (something may be watching it and start it again)
+    if not wait_closed(port, 6 if ident else 0.1):
+        sys.exit(f"{s['name']} started itself again, so something on this Pi keeps it running.")
+    if ident:
+        off[ident] = rec; save(STATE, off)
+    msg = f"{s['name']} (port {port}) is off."
+    if rec["boot_off"]: msg += " It stays off after a restart."
+    elif s["boot"] == "yes": msg += " It comes back when the Pi restarts."
+    elif not ident: msg += " To use it again, open it the way you did before."
+    print(msg)
+
+
+def start(ident):
+    off = load(STATE, {}); r = off.get(ident)
+    if not r:
+        sys.exit("That one isn't on the list any more.")
+    if r["kind"] == "container":
+        rc, out = run(*as_user(r["svc_user"], r["tool"], "start", r["container"]), t=60)
+    else:
+        if r.get("boot_off"):
+            ctl(r["kind"], r["svc_user"], "enable", *r.get("triggers", []), r["unit"])
+        rc, out = ctl(r["kind"], r["svc_user"], "start", *r.get("triggers", []), r["unit"])
+    if rc:
+        sys.exit(f"{r['name']} didn't start: {out[-200:]}")
+    off.pop(ident); save(STATE, off)
+    print(f"{r['name']} is on again.")
+
+
+what, arg, more = sys.argv[1:4]
+if what == "list":
+    run_, off = look(), load(STATE, {})
+    on = {(s["kind"], s["svc_user"], s["unit"] or s["container"]) for s in run_}      # started again some other way
+    left = {k: r for k, r in off.items() if (r["kind"], r["svc_user"], r["unit"] or r["container"]) not in on}
+    if left != off: save(STATE, left)
+    print(json.dumps({"on": run_, "off": [dict(r, id=k) for k, r in left.items()]}))
+elif what == "stop":
+    if not re.fullmatch(r"[0-9]{1,5}", arg): sys.exit("bad port")
+    stop(int(arg), more == "forever")
+elif what == "start": start(arg)
+else:
+    off = load(STATE, {}); off.pop(arg, None); save(STATE, off); print("Taken off the list.")
+PY
+    ;;
+
 reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi500-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi500-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

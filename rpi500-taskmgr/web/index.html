@@ -114,6 +114,7 @@ dialog::backdrop{background:#000a}
   <button data-tab="network">Network</button>
   <button data-tab="hotspot">Hotspot</button>
   <button data-tab="tools">Tools</button>
+  <button data-tab="sites">Web servers</button>
 </nav>
 <main>
 <!-- OVERVIEW -->
@@ -213,6 +214,16 @@ dialog::backdrop{background:#000a}
 </section>
 
 <!-- TOOLS -->
+<section class="tab" id="t-sites">
+  <div class="lockmsg when-locked">🔒 Log in to see the web servers on this Pi and turn them off.</div>
+  <div class="needs-auth">
+    <div class="row" style="margin-bottom:10px;justify-content:space-between"><b id="siteCount">Looking…</b>
+      <label class="switch"><input type="checkbox" id="siteKeep"><span class="trk"></span>Keep off after a restart</label></div>
+    <div class="tablewrap"><table id="siteT"><thead><tr><th>Web server</th><th class="num">Port</th><th class="hide-sm">Who can open it</th>
+      <th class="hide-sm">Program</th><th class="num hide-sm">Memory</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
 <section class="tab" id="t-tools">
   <div class="lockmsg when-locked" style="margin-bottom:12px">🔒 The tools change the Pi, so they need the control password. <button class="btn sm acc" id="loginBtn2">Log in</button></div>
   <div class="grid g3 needs-auth">
@@ -238,6 +249,11 @@ dialog::backdrop{background:#000a}
       </div>
       <div class="muted">Overclock (applies after a reboot)</div>
       <div class="row" id="ocBtns" style="margin:4px 0 6px"></div>
+      <div class="row" id="ocExtra" style="margin:0 0 6px;display:none">
+        <span>Extra voltage (optional)</span>
+        <label class="switch"><input type="checkbox" data-ocx="2"><span class="trk"></span>Stage 2</label>
+        <label class="switch"><input type="checkbox" data-ocx="3"><span class="trk"></span>Stage 3</label>
+      </div>
       <div class="small">Current: <span id="ocNow"></span></div>
     </div>
     <div class="card">
@@ -489,6 +505,7 @@ function renderTools() {
     $$('input[name=gov]').forEach(r => r.checked = r.value === g);
   }
   $("#ocNow").textContent = S.oc || "—";
+  $$("#ocExtra [data-ocx]").forEach(b => { if (Date.now() - (b._t || 0) > 6000) b.checked = (S.oc_extra || []).includes(+b.dataset.ocx); });
   $$("#ocBtns [data-oc]").forEach(b => { const on = b.dataset.oc === S.oc_prof;   // ◉ = the chosen preset
     b.classList.toggle("acc", on); b.textContent = (on ? "◉ " : "○ ") + b.dataset.label; });
   const st = S.stability || {};
@@ -725,11 +742,39 @@ $("#loginForm").onsubmit = async e => {   // Enter in the password box and the L
   $("#loginGo").disabled = false;
 };
 
+// ---------- web servers
+let SITES = {on:[], off:[]}, sitesBusy = false;
+async function loadSites() {
+  if (!AUTH || sitesBusy) return;
+  sitesBusy = true;
+  try {
+    SITES = await api("/api/sites");
+    const mb = b => b > 1073741824 ? (b / 1073741824).toFixed(1) + " GB" : Math.round(b / 1048576) + " MB";
+    $("#siteCount").textContent = SITES.error ? "Couldn't look: " + SITES.error : `${SITES.on.length} running` + (SITES.off.length ? ` · ${SITES.off.length} turned off` : "");
+    $("#siteT tbody").innerHTML = SITES.on.map((s, i) => `<tr><td>${s.local ? esc(s.name) : `<a style="color:var(--accent)" target="_blank" rel="noopener noreferrer" href="http${s.tls ? "s" : ""}://${esc(location.hostname)}:${+s.port}/">${esc(s.name)}</a>`}</td>
+      <td class="num">${+s.port}</td><td class="hide-sm">${s.local ? "Only this Pi" : "Your network"}</td><td class="hide-sm">${esc(s.program)}</td><td class="num hide-sm">${s.mem ? mb(s.mem) : "—"}</td>
+      <td class="num">${s.self ? '<span class="muted">this page</span>' : s.locked ? '<span class="muted">system</span>' : `<button class="btn sm danger" data-site="${i}">Turn off</button>`}</td></tr>`).join("")
+      + SITES.off.map((s, i) => `<tr style="opacity:.65"><td>${esc(s.name)}</td><td class="num">${+s.port}</td><td class="hide-sm">off</td><td class="hide-sm">${esc(s.program)}</td><td class="num hide-sm">—</td>
+      <td class="num"><button class="btn sm" data-siteon="${i}">Turn on</button></td></tr>`).join("") || `<tr><td colspan="6" class="muted">No web servers are running.</td></tr>`;
+  } catch (e) {}
+  sitesBusy = false;
+}
+$("#siteT").addEventListener("click", e => {
+  const a = e.target.closest("[data-site]"), b = e.target.closest("[data-siteon]");
+  if (a) {
+    const s = SITES.on[+a.dataset.site], keep = $("#siteKeep").checked, svc = s.kind === "system" || s.kind === "user";
+    const more = svc ? (keep ? "It won't start with the Pi any more, until you turn it on again here." : s.boot === "yes" ? "It comes back when the Pi restarts." : "You can turn it on again here.")
+      : s.kind === "container" ? "You can turn it on again here." : `This closes the program “${s.program}”. To use it again, open it on the Pi the way you did before.`;
+    if (confirm(`Turn off “${s.name}” (port ${s.port})?\n\n${more}`)) act("site-off", {port:s.port, keep}, "Turn off " + s.name).then(loadSites);
+  }
+  if (b) { const s = SITES.off[+b.dataset.siteon]; act("site-on", {id:s.id}, "Turn on " + s.name).then(loadSites); }
+});
+
 // ---------- tabs + polling
 function showTab(t) {
   TAB = t; $$("nav button").forEach(b => b.classList.toggle("sel", b.dataset.tab === t));
   $$(".tab").forEach(s => s.classList.toggle("sel", s.id === "t-" + t));
-  if (t === "procs") loadProcs(); if (t === "hotspot") loadVisitors();
+  if (t === "sites") loadSites(); if (t === "procs") loadProcs(); if (t === "hotspot") loadVisitors();
   try { localStorage.setItem("rz-tab", t); } catch (e) {}
 }
 $$("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
@@ -745,10 +790,18 @@ async function poll() {
   $("#huser").textContent = "👤 " + (INFO.user || "?");
   document.title = INFO.app || document.title;
   $("#ocBtns").innerHTML = (INFO.oc_presets || []).map(([p, t, f]) => `<button class="btn" data-oc="${p}" data-full="${esc(f)}" data-label="${esc(t)}">○ ${esc(t)}</button>`).join("");
+  if (INFO.pi5) $("#ocExtra").style.display = "";
+  $$("#ocExtra [data-ocx]").forEach(b => b.addEventListener("change", async () => {
+    const st = +b.dataset.ocx, on = b.checked; b._t = Date.now();
+    if (on && !confirm(`Give the chip a little more voltage at Stage ${st}? Try this if Stage ${st} freezes or fails the Stability test. The Pi runs warmer, so it needs good cooling and the proper power supply.`)) { b.checked = false; return; }
+    const j = await act("oc-extra", {stage:st, on}, `Extra voltage at Stage ${st}: ${on ? "ON" : "OFF"}`);
+    if (!j || j.rc !== 0) b.checked = !on;
+    else if (S.oc_prof === {2:"2800", 3:"3000"}[st] && confirm("Saved. Reboot now to apply it?")) act("reboot", {}, "Reboot");
+  }));
   let t = "overview"; try { t = localStorage.getItem("rz-tab") || t; } catch (e) {}
   showTab(t); poll();
   setInterval(poll, 2000);
-  setInterval(() => { if (TAB === "procs") loadProcs(); if (TAB === "hotspot") loadVisitors(); }, 3500);
+  setInterval(() => { if (TAB === "sites") loadSites(); if (TAB === "procs") loadProcs(); if (TAB === "hotspot") loadVisitors(); }, 3500);
 })();
 </script>
 </body>
