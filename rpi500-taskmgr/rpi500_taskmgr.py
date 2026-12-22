@@ -449,6 +449,59 @@ def listening_ports():
         return set()
 
 
+_wifi_info = {}
+
+
+def wifi_adapters():
+    """Every Wi-Fi adapter in the Pi, built-in first: dev, mac, usb, ap (can run a hotspot), label.
+    mac is the adapter's own hardware address, so a choice sticks even if wlan0 and wlan1 swap places."""
+    out = []
+    for path in sorted(glob.glob("/sys/class/net/*/phy80211")):
+        base = os.path.dirname(path)
+        dev = os.path.basename(base)
+        mac = read_file(path + "/macaddress").strip().lower()
+        if (dev, mac) not in _wifi_info:
+            usb = re.search(r"/usb\d", os.path.realpath(base + "/device")) is not None
+            _, info = run(["iw", "phy", read_file(path + "/name").strip(), "info"], 3)
+            can_ap = "Supported interface modes" not in info or re.search(r"^\s*\* AP$", info, re.M) is not None
+            maker = ""
+            if usb:
+                _, props = run(["udevadm", "info", "-q", "property", "-p", base], 3)
+                m = re.search(r"^ID_VENDOR_FROM_DATABASE=(.+)$", props, re.M)
+                maker = " ".join(m.group(1).split()[:2])[:18] if m else ""
+            label = f"USB{' ' + maker if maker else ' adapter'} ({dev})" if usb else f"Built-in ({dev})"
+            _wifi_info[dev, mac] = dict(dev=dev, mac=mac, usb=usb, ap=can_ap, label=label)
+        out.append(_wifi_info[dev, mac])
+    return sorted(out, key=lambda a: (a["usb"], a["dev"]))
+
+
+def wifi_state(active):
+    """What each adapter is doing. active: the output of nmcli -t -f NAME,DEVICE con show --active."""
+    ads = wifi_adapters()
+    want = (re.findall(r"^AP_ADAPTER=(.*)$", read_file(LED_CONF), re.M) or [""])[-1].strip()
+    pick = next((a for a in ads if a["mac"] == want), None)
+    live = next((ln.split(":", 1)[1] for ln in active.splitlines() if ln.startswith(AP_CON + ":")), "")
+    joined = {}
+    for a in ads:
+        if a["dev"] == live:
+            continue
+        _, out = run(["iw", "dev", a["dev"], "link"], 3)
+        m = re.search(r"SSID: (.+)", out)
+        if m:
+            s = re.search(r"signal: (-?\d+) dBm", out)
+            joined[a["dev"]] = {"ssid": m.group(1).strip(), "signal": int(s.group(1)) if s else None}
+    chosen = pick or (ads[0] if ads else None)
+    dev = live or (chosen["dev"] if chosen else "wlan0")
+    # The hotspot's own address range is also a very common home one; two networks on it at once get mixed up.
+    clash = ""
+    if live:
+        net = AP_IP.rsplit(".", 1)[0] + "."
+        clash = next((n for n, al in psutil.net_if_addrs().items() if n != live and not n.startswith(("lo", "docker"))
+                      for x in al if x.family == socket.AF_INET and x.address.startswith(net)), "")
+    return {"adapters": ads, "ap_adapter": chosen["mac"] if chosen else "", "ap_missing": bool(want and not pick),
+            "ap_dev": dev, "ap_live": live, "ap_clash": clash, "joined": joined}
+
+
 def hotspot_clients(dev="wlan0"):
     """Devices joined to the hotspot, as dicts: mac, ip, name, signal, rx, tx, secs.
     Uses the Wi-Fi chip's own station list (exact join/leave), plus DHCP leases for names."""
@@ -840,20 +893,15 @@ class SlowPoller(threading.Thread):
         fans = glob.glob("/sys/class/hwmon/hwmon*/fan1_input")
         d["fan_rpm"] = int(read_file(fans[0], "0") or 0) if fans else None
 
-        _, out = run(["iw", "dev", "wlan0", "link"], 3)
-        m = re.search(r"SSID: (.+)", out)
-        d["ssid"] = m.group(1).strip() if m else ""
-        m = re.search(r"signal: (-?\d+) dBm", out)
-        d["signal"] = int(m.group(1)) if m else None
-
         rc, out = run(["nmcli", "-t", "-f", "NAME,DEVICE", "con", "show", "--active"], 4)
         d["nm"] = rc == 0
         d["ap_on"] = any(line.split(":")[0] == AP_CON for line in out.splitlines()) if rc == 0 else False
-        d["clients"] = hotspot_clients() if d["ap_on"] else []
+        d.update(wifi_state(out if rc == 0 else ""))
+        d["clients"] = hotspot_clients(d["ap_dev"]) if d["ap_on"] else []
         d["ap_band"] = "a" if re.search(r"^AP_BAND=a", read_file(LED_CONF), re.M) else "bg"
         d["ap_freq"] = None
         if d["ap_on"]:
-            _, out = run(["iw", "dev", "wlan0", "info"], 3)
+            _, out = run(["iw", "dev", d["ap_dev"], "info"], 3)
             m = re.search(r"channel (\d+) \((\d+) MHz", out)
             d["ap_freq"] = (int(m.group(1)), int(m.group(2))) if m else None
 
@@ -949,7 +997,8 @@ class NicLights(tk.Frame):
     def __init__(self, parent, name, bg, show_name=True):
         super().__init__(parent, bg=bg)
         if show_name:
-            tk.Label(self, text=name, bg=bg, fg=C["fg"], font=FONT_B).pack(side="left", padx=(0, 5))
+            self.name_lbl = tk.Label(self, text=name, bg=bg, fg=C["fg"], font=FONT_B)
+            self.name_lbl.pack(side="left", padx=(0, 5))
         self.link = Light(self, "LINK", bg)
         self.rx = Light(self, "RX", bg)
         self.tx = Light(self, "TX", bg)
@@ -2743,6 +2792,14 @@ class App(tk.Tk):
         info.columnconfigure(1, weight=1)
         tk.Label(info, text="Wi-Fi band", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w").grid(
             row=4, column=0, sticky="w", padx=(10, 6), pady=(3, 1))
+        tk.Label(info, text="Adapter", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w").grid(
+            row=5, column=0, sticky="w", padx=(10, 6), pady=(3, 1))
+        self.adapter_var = tk.StringVar()
+        self.adapter_combo = ttk.Combobox(info, textvariable=self.adapter_var, state="readonly", width=24)
+        self.adapter_combo.grid(row=5, column=1, columnspan=2, sticky="we", padx=(0, 10), pady=(3, 1))
+        self.adapter_combo.bind("<<ComboboxSelected>>", lambda e: self.act_adapter())
+        self._adapters = []
+        self._adapter_busy = 0.0
         bandrow = tk.Frame(info, bg=C["panel"])
         bandrow.grid(row=4, column=1, columnspan=2, sticky="w", pady=(3, 1))
         self.band_24 = tk.Label(bandrow, text="2.4 GHz", bg=C["panel"], font=FONT_B, cursor="hand2")
@@ -3397,8 +3454,9 @@ class App(tk.Tk):
             self.run_action("Stop hotspot (reconnecting to your usual Wi-Fi)", lambda: run_helper("ap-down"))
             return
         msg = f"Start the {AP_SSID} hotspot?\n\nPeople nearby join with password {AP_PASS} and reach the Pi at {AP_IP}."
-        if sd.get("ssid"):
-            msg += (f"\n\nThis disconnects Wi-Fi from “{sd['ssid']}”. If you're remoted in over that Wi-Fi, "
+        on = sd.get("joined", {}).get(sd.get("ap_dev"))
+        if on:
+            msg += (f"\n\nThis disconnects Wi-Fi from “{on['ssid']}”. If you're remoted in over that Wi-Fi, "
                     f"join {AP_SSID} and connect to {AP_IP} instead.")
         self.run_action("Start hotspot", lambda: run_helper("ap-up"), confirm=msg)
 
@@ -3691,6 +3749,47 @@ class App(tk.Tk):
         self.run_action(f"Hotspot band → {name}", lambda: run_helper("ap-band", "5" if five else "2.4", timeout=60),
                         on_done=lambda rc: setattr(self, "_band_busy", time.time() - 3))
 
+    def act_adapter(self):
+        """The hotspot's adapter drop-down."""
+        sd = self.slow.get()
+        i = self.adapter_combo.current()
+        self.adapter_combo.selection_clear()
+        a = self._adapters[i] if 0 <= i < len(self._adapters) else None
+        if a is None or a["mac"] == sd.get("ap_adapter") and not sd.get("ap_missing"):
+            return
+        if not a["ap"]:
+            messagebox.showinfo(APP_NAME, f"{a['label']} can't run a hotspot. Its driver doesn't support it.", parent=self)
+            self._adapter_busy = 0.0
+            self._update_adapter(sd)
+            return
+        if sd.get("ap_on") and a["dev"] != sd.get("ap_live"):
+            n = len(sd.get("clients", []))
+            on = sd.get("joined", {}).get(a["dev"])
+            msg = (f"Move the hotspot to {a['label']}?\n\nThe hotspot restarts, so "
+                   + (f"the {n} connected device{'s' if n != 1 else ''} will drop off for a few seconds and rejoin."
+                      if n else "it will be off for a few seconds.")
+                   + (f"\n\nThis disconnects that adapter from “{on['ssid']}”." if on else "")
+                   + "\n\nIf you're connected by VNC over the hotspot, you'll need to reconnect.")
+            if not messagebox.askyesno(APP_NAME, msg, parent=self):
+                self._update_adapter(sd)
+                return
+        self._adapter_busy = time.time() + 90   # leave the drop-down alone until this finishes
+        self.run_action(f"Hotspot adapter → {a['label']}", lambda: run_helper("ap-adapter", a["mac"], timeout=90),
+                        on_done=lambda rc: setattr(self, "_adapter_busy", time.time() + 3))
+
+    def _update_adapter(self, sd):
+        if "adapters" not in sd or time.time() < self._adapter_busy:
+            return
+        ads = sd["adapters"]
+        if ads != self._adapters:
+            self._adapters = list(ads)
+            self.adapter_combo.config(values=[a["label"] + ("" if a["ap"] else " - no hotspot") for a in ads])
+        cur = next((i for i, a in enumerate(ads) if a["mac"] == sd.get("ap_adapter")), None)
+        if cur is None:
+            self.adapter_var.set("No Wi-Fi adapter found")
+        elif self.adapter_combo.current() != cur:
+            self.adapter_combo.current(cur)
+
     def _show_data_info(self):
         self.data_info.config(text=(
             "Wi-Fi for the Pi, mobile data for the internet."
@@ -3922,6 +4021,13 @@ class App(tk.Tk):
     def _update_header(self, sd):
         ips = [a for _, a in ipv4_addrs()]
         self.hdr_ip.config(text="  ·  ".join(ips) if ips else "no network")
+        # There's only room for one Wi-Fi adapter up here, so show the one the hotspot uses
+        shown = next((n for n in self.header_lights if n.startswith("wl")), None)
+        dev = sd.get("ap_dev")
+        if shown and dev and dev != shown:
+            w = self.header_lights.pop(shown)
+            w.name_lbl.config(text=dev)
+            self.header_lights[dev] = w
         if not sd.get("bt_present", True):
             self.hdr_bt.set(C["red"], "Bluetooth: no adapter")
         elif not sd.get("bt_powered"):
@@ -4066,13 +4172,14 @@ class App(tk.Tk):
             lab["total"].config(text=f"Since boot: ↓ {fmt_bytes(c.bytes_recv)}  ↑ {fmt_bytes(c.bytes_sent)}")
             carrier = read_file(f"/sys/class/net/{n}/carrier") == "1"
             if n.startswith("wl"):
-                if sd.get("ap_on"):
+                on = sd.get("joined", {}).get(n)
+                if n == sd.get("ap_live"):
                     fq = sd.get("ap_freq")
                     bandtxt = (f" on {'5' if fq[1] > 4000 else '2.4'} GHz" if fq else "")
                     extra = f"Hosting hotspot {AP_SSID}{bandtxt} · {len(sd.get('clients', []))} connected"
-                elif sd.get("ssid"):
-                    sig = sd.get("signal")
-                    extra = f"Joined “{sd['ssid']}”" + (f" · {sig} dBm ({signal_words(sig)})" if sig is not None else "")
+                elif on:
+                    sig = on["signal"]
+                    extra = f"Joined “{on['ssid']}”" + (f" · {sig} dBm ({signal_words(sig)})" if sig is not None else "")
                 else:
                     extra = "Not connected"
             else:
@@ -4115,7 +4222,16 @@ class App(tk.Tk):
         else:
             text = ("5 GHz: faster, shorter range, not seen by older devices." if band == "a"
                     else "2.4 GHz: longest range, works with every device.")
+        if sd.get("ap_missing"):
+            text += " ⚠ The adapter you picked isn't plugged in, so the built-in Wi-Fi is used."
+        elif sd.get("ap_live") and sd.get("ap_adapter") and self._adapters and sd["ap_live"] != next(
+                (a["dev"] for a in self._adapters if a["mac"] == sd["ap_adapter"]), sd["ap_live"]):
+            text += f" ⚠ It wouldn't start on the adapter you picked, so it's on {sd['ap_live']}."
+        if sd.get("ap_clash"):
+            text += (f" ⚠ {sd['ap_clash']} is on a network with the same address range as the hotspot, "
+                     "so devices may have trouble reaching the Pi.")
         self.band_info.config(text=text)
+        self._update_adapter(sd)
         if sd.get("shelf_url"):
             self.ap_vals["The Shelf"].config(text=sd["shelf_url"])
         st, t0, t1, rb, _ = update_state()

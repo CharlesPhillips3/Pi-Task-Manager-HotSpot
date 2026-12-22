@@ -7,7 +7,6 @@ AP_CON="RPI400-OPEN"              # NetworkManager's name for the profile (never
 AP_SSID_DEFAULT="RPI400-OPEN"     # Wi-Fi name and password, unless changed in the app
 AP_PASS_DEFAULT="fifty-seven57"
 AP_ADDR="192.168.1.250/24"
-AP_DEV="wlan0"
 OC_BEGIN="# >>> rpi400-taskmgr overclock >>>"
 OC_END="# <<< rpi400-taskmgr overclock <<<"
 GPU_BEGIN="# >>> rpi400-taskmgr graphics boost >>>"
@@ -70,6 +69,34 @@ ap_data_apply() {
             "dhcp-option=3" "dhcp-option=6" > "$DATA_CONF"
     fi
 }
+
+# ---- which Wi-Fi adapter runs the hotspot
+# Remembered by the adapter's own hardware address, because wlan0 and wlan1 can swap places after a restart.
+# If the chosen adapter isn't plugged in, the built-in one is used, so the Pi can always be reached.
+SYSFS="${RPI400_SYSFS:-/sys}"       # overrides are for testing only
+wifi_devs() { local d; for d in "$SYSFS"/class/net/*; do [ -e "$d/phy80211" ] && echo "${d##*/}"; done; }
+wifi_mac() { tr 'A-F' 'a-f' 2>/dev/null < "$SYSFS/class/net/$1/phy80211/macaddress"; }
+wifi_usb() { readlink -f "$SYSFS/class/net/$1/device" 2>/dev/null | grep -q '/usb[0-9]'; }
+wifi_can_ap() {   # yes unless the driver clearly says it can't run a hotspot
+    local out; out=$(iw phy "$(cat "$SYSFS/class/net/$1/phy80211/name" 2>/dev/null)" info 2>/dev/null)
+    ! grep -q 'Supported interface modes' <<<"$out" || grep -Eq '^[[:space:]]*\* AP$' <<<"$out"
+}
+wifi_name() { if wifi_usb "$1"; then echo "USB Wi-Fi adapter ($1)"; else echo "built-in Wi-Fi ($1)"; fi; }
+ap_dev_builtin() {
+    local d
+    for d in $(wifi_devs); do wifi_usb "$d" || { echo "$d"; return 0; }; done
+    d=$(wifi_devs | head -1); echo "${d:-wlan0}"
+}
+ap_dev_of() {   # ap_dev_of MAC — that adapter's name right now
+    local d
+    for d in $(wifi_devs); do [ "$(wifi_mac "$d")" = "$1" ] && { echo "$d"; return 0; }; done
+    return 1
+}
+ap_dev_pick() { local m; m=$(conf_get AP_ADAPTER); { [ -n "$m" ] && ap_dev_of "$m"; } || ap_dev_builtin; }
+ap_dev_live() {   # the adapter the hotspot is running on right now
+    nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | sed -n "s/^$AP_CON://p" | head -1
+}
+AP_DEV="$(ap_dev_pick)"
 
 valid_text() {   # valid_text STRING MIN MAX — plain printable characters only
     local v="$1"
@@ -185,10 +212,25 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
         connection.autoconnect no
     )
     if nmcli -t -f NAME con show | grep -qxF "$AP_CON"; then
-        nmcli con modify "$AP_CON" "${props[@]}"
+        nmcli con modify "$AP_CON" connection.interface-name "$AP_DEV" "${props[@]}"
     else
         nmcli con add type wifi ifname "$AP_DEV" con-name "$AP_CON" ssid "$AP_SSID" "${props[@]}" >/dev/null
     fi
+}
+
+ap_start() {   # start the hotspot on AP_DEV, on the chosen band or else on 2.4 GHz
+    local band; band=$(ap_band)
+    if ap_ensure "$band" && nmcli con up "$AP_CON" >/dev/null 2>&1; then
+        echo "Hotspot $AP_SSID is up on $(band_name "$band") at ${AP_ADDR%/*} (password: $AP_PASS), using the $(wifi_name "$AP_DEV")"
+    elif [ "$band" = a ] && ap_ensure bg && nmcli con up "$AP_CON" >/dev/null 2>&1; then
+        # 5 GHz wouldn't start here (country rules or the chip said no) — never leave the Pi unreachable
+        echo "5 GHz wouldn't start here, so the hotspot is running on 2.4 GHz instead."
+        echo "Hotspot $AP_SSID is up on 2.4 GHz at ${AP_ADDR%/*} (password: $AP_PASS), using the $(wifi_name "$AP_DEV")"
+    else
+        return 1
+    fi
+    led_enabled && led_start >/dev/null
+    return 0
 }
 
 # ---- NVMe SSD at full speed (PCIe Gen 3)
@@ -199,7 +241,6 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
 # unplugging it and plugging it back in starts it with the normal config.txt, so nothing has changed.
 NVME_BEGIN="# >>> rpi400-taskmgr nvme full speed >>>"
 NVME_END="# <<< rpi400-taskmgr nvme full speed <<<"
-SYSFS="${RPI400_SYSFS:-/sys}"       # overrides are for testing only
 DEVDIR="${RPI400_DEVDIR:-/dev}"
 TRYBOOT_TXT="$(dirname "$CFG")/tryboot.txt"
 NVME_UNIT=/etc/systemd/system/rpi400-nvme-check.service
@@ -361,15 +402,14 @@ ap-up)
     ap_ensure || exit 1
     rfkill unblock wifi 2>/dev/null
     nmcli radio wifi on
-    band=$(ap_band)
-    if nmcli con up "$AP_CON" >/dev/null 2>&1; then
-        echo "Hotspot $AP_SSID is up on $(band_name "$band") at ${AP_ADDR%/*} (password: $AP_PASS)"
-        led_enabled && led_start >/dev/null
-    elif [ "$band" = a ] && ap_ensure bg && nmcli con up "$AP_CON" >/dev/null 2>&1; then
-        # 5 GHz wouldn't start here (country rules or the chip said no) — never leave the Pi unreachable
-        echo "5 GHz wouldn't start here, so the hotspot is running on 2.4 GHz instead."
-        echo "Hotspot $AP_SSID is up on 2.4 GHz at ${AP_ADDR%/*} (password: $AP_PASS)"
-        led_enabled && led_start >/dev/null
+    want=$(conf_get AP_ADAPTER)
+    [ -n "$want" ] && ! ap_dev_of "$want" >/dev/null &&
+        echo "The chosen Wi-Fi adapter isn't plugged in, so the $(wifi_name "$AP_DEV") is used."
+    if ap_start; then
+        :
+    elif [ "$AP_DEV" != "$(ap_dev_builtin)" ] && { echo "The hotspot wouldn't start on the $(wifi_name "$AP_DEV"), so trying the built-in Wi-Fi."
+            AP_DEV=$(ap_dev_builtin); ap_start; }; then
+        :
     else
         echo "Couldn't start the hotspot. Check the Wi-Fi country is set: sudo raspi-config → Localisation → WLAN Country"
         exit 1
@@ -399,6 +439,34 @@ ap-set)   # ap-set NAME PASSWORD   (or: ap-set --default)
             echo "The hotspot didn't restart. Start it again from the app."
         fi
     fi
+    ;;
+
+ap-adapter)   # ap-adapter MAC — which Wi-Fi adapter runs the hotspot
+    mac=$(tr 'A-F' 'a-f' <<<"${2:-}")
+    [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || {
+        for d in $(wifi_devs); do echo "$([ "$d" = "$AP_DEV" ] && echo '*' || echo ' ') $(wifi_mac "$d")  $(wifi_name "$d")"; done
+        echo "usage: rpi400-helper ap-adapter ADDRESS   (* = used for the hotspot)"; exit 2; }
+    new=$(ap_dev_of "$mac") || { echo "That Wi-Fi adapter isn't plugged in any more."; exit 1; }
+    wifi_can_ap "$new" || { echo "The $(wifi_name "$new") can't run a hotspot (its driver doesn't support it)."; exit 1; }
+    old_mac=$(conf_get AP_ADAPTER); live=$(ap_dev_live)
+    set_conf AP_ADAPTER "$mac"; AP_DEV="$new"
+    if [ -z "$live" ]; then
+        ap_ensure || exit 1
+        echo "The hotspot will use the $(wifi_name "$new")."
+        exit 0
+    fi
+    [ "$live" = "$new" ] && { echo "The hotspot is already on the $(wifi_name "$new")."; exit 0; }
+    nmcli con down "$AP_CON" >/dev/null 2>&1
+    rfkill unblock wifi 2>/dev/null
+    if ap_start; then
+        nmcli dev set "$live" autoconnect yes >/dev/null 2>&1   # the other adapter is free to join your Wi-Fi again
+        exit 0
+    fi
+    # Put everything back the way it was
+    if [ -n "$old_mac" ]; then set_conf AP_ADAPTER "$old_mac"; else sed -i '/^AP_ADAPTER=/d' "$CONF"; fi
+    echo "The hotspot wouldn't start on the $(wifi_name "$new"), so it's going back to the $(wifi_name "$live")."
+    AP_DEV="$live"; ap_start || echo "It didn't restart there either. Start it again from the app."
+    exit 1
     ;;
 
 ap-data)   # ap-data keep | share | status
@@ -460,6 +528,7 @@ ap-down)
     # Stop the hotspot and hand Wi-Fi back to your saved networks.
     # (Never use "nmcli device connect" here: it treats the hotspot as a network to join
     #  and switches it straight back on.)
+    was_on=$(ap_dev_live)
     for _ in 1 2 3; do
         ap_is_up || break
         nmcli con down "$AP_CON" >/dev/null 2>&1
@@ -471,11 +540,12 @@ ap-down)
         exit 1
     fi
     echo "Hotspot stopped"
+    AP_DEV="${was_on:-$AP_DEV}"
     nmcli dev set "$AP_DEV" autoconnect yes >/dev/null 2>&1
     nmcli dev wifi rescan >/dev/null 2>&1
-    wifi_joined() {   # prints the Wi-Fi network wlan0 is on (never the hotspot)
-        nmcli -t -f DEVICE,STATE,CONNECTION dev 2>/dev/null |
-            awk -F: -v d="$AP_DEV" -v ap="$AP_CON" '$1==d && $2=="connected" && $3!=ap {print $3; exit}'
+    wifi_joined() {   # prints the Wi-Fi network the Pi is on (never the hotspot)
+        nmcli -t -f TYPE,STATE,CONNECTION dev 2>/dev/null |
+            awk -F: -v ap="$AP_CON" '$1=="wifi" && $2=="connected" && $3!=ap {print $3; exit}'
     }
     # Give NetworkManager a few seconds to rejoin a saved network by itself
     for _ in 1 2 3 4 5 6 7 8; do
@@ -753,7 +823,8 @@ d = json.load(sys.stdin); print(d.get("BackendState", ""), d.get("AuthURL", ""))
 kick)
     mac="${2:-}"
     [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || { echo "bad MAC address"; exit 2; }
-    iw dev "$AP_DEV" station del "$mac" && echo "Disconnected $mac"
+    live=$(ap_dev_live)
+    iw dev "${live:-$AP_DEV}" station del "$mac" && echo "Disconnected $mac"
     ;;
 
 vnc-enable)
@@ -1387,7 +1458,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

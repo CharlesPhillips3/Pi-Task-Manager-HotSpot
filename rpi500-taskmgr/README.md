@@ -76,7 +76,7 @@ To remove everything: `sudo bash uninstall.sh`
 
 **Graphics boost** (Off / Stage 1 / 2 / 3) · **NVMe SSD full speed** (PCIe Gen 3, tested safely first) and an SSD speed test · stability test · **Update everything** · VNC · **Web page** for phones & PCs · **Tailscale** (reach the Pi from anywhere) · start-at-login · reboot / shut down |
 
-The top bar always shows your IP addresses, a **👥 people counter** for the hotspot, and link lights for `eth0`, `wlan0` and Bluetooth, whatever tab you're on.
+The top bar always shows your IP addresses, a **👥 people counter** for the hotspot, and link lights for `eth0`, the hotspot's Wi-Fi adapter and Bluetooth, whatever tab you're on.
 
 ### 👥 Who's Connected window (Ctrl+P)
 
@@ -150,6 +150,8 @@ The light next to the heading shows the live link (**Gen 2** or **Gen 3**, green
 - **Limits:** these tiny models are handy for quick questions, explanations and drafting. They're much less knowledgeable than big online AIs and can be confidently wrong, so double-check anything important. While answering, the AI uses the CPU heavily, so the Pi warms up and drains a battery faster.
 - **Needs** the 64-bit Raspberry Pi OS. The installer sets everything up if the Pi is online (skip with `SKIP_AI=1`, or choose a model with `AI_MODEL=gemma3:4b`). Otherwise, flip the AI switch later to install it.
 
+**Which Wi-Fi adapter.** Plugged in a USB Wi-Fi adapter with a better antenna? Pick it in the **Adapter** drop-down in the Tools tab's hotspot box (also on the web page's Hotspot tab), and the hotspot runs on it. If the hotspot is on, it moves over in a few seconds. The built-in Wi-Fi is then free to join your own network at the same time. The choice is remembered for the automatic hotspot at boot. If the adapter is unplugged or won't start, the built-in Wi-Fi takes over, so you're never locked out. From a terminal, `sudo rpi500-helper ap-adapter` lists the adapters, and `sudo rpi500-helper ap-adapter ADDRESS` picks one.
+
 **2.4 GHz or 5 GHz.** The **Wi-Fi band** switch in the Tools tab's hotspot box picks the band. It's also available from a terminal with `sudo rpi500-helper ap-band 2.4` or `5`.
 
 | | 2.4 GHz (default) | 5 GHz |
@@ -166,7 +168,7 @@ If the hotspot is running, switching restarts it and connected devices rejoin af
 
 **Your own name and password.** Press **✏ Change** next to the network name in the Tools tab, type a new name (1–32 characters) and password (8–63), and press Enter. The QR code updates, and the automatic hotspot at boot uses the new name. If the hotspot is on it restarts, and everyone joins again with the new password. **Back to default** returns to RPI500-OPEN / fifty-seven57, as does `sudo rpi500-helper ap-set --default`.
 
-**The hotspot address.** `192.168.1.250` is on the same range many home routers use. That's fine because the hotspot only runs when the Pi isn't on another network. People join RPI500-OPEN and open `http://192.168.1.250:8080/` to reach The Shelf (its usual port). If you set The Shelf up on port 80 instead, the Tools tab notices and shows `http://192.168.1.250/`.
+**The hotspot address.** `192.168.1.250` is on the same range many home routers use. That's fine while the hotspot is the Pi's only network. If the Pi is also on a home network that uses `192.168.1.x`, devices may have trouble reaching it, and the app shows a warning. People join RPI500-OPEN and open `http://192.168.1.250:8080/` to reach The Shelf (its usual port). If you set The Shelf up on port 80 instead, the Tools tab notices and shows `http://192.168.1.250/`.
 
 **Coming home.** Once the hotspot is on, the Pi won't hop back onto your home Wi-Fi by itself. Press Ctrl+H (Stop hotspot) and it reconnects.
 
@@ -204,6 +206,6 @@ sudo bash setup-shortcuts.sh
 | `rpi500-helper` | `/usr/local/bin/` | Small root-only script for the privileged buttons |
 | `rpi500_web.py` + `web/index.html` | `/opt/rpi500-taskmgr/` | The web page for phones and PCs (`rpi500-web.service`, off until switched on) |
 | `rpi500-fallback-ap` + `.service` | `/usr/local/sbin/`, systemd | Starts the hotspot at boot when offline |
-| `/etc/rpi500-taskmgr.conf` | (created) | Hotspot name/password (`AP_SSID`, `AP_PASS`), band (`AP_BAND`), mobile-data setting (`AP_SHARE`) and power-light setting (`LED_BLINK`) |
+| `/etc/rpi500-taskmgr.conf` | (created) | Hotspot name/password (`AP_SSID`, `AP_PASS`), band (`AP_BAND`), chosen adapter (`AP_ADAPTER`), mobile-data setting (`AP_SHARE`) and power-light setting (`LED_BLINK`) |
 | `setup-shortcuts.sh` | (run from the folder) | Adds the global shortcuts for labwc, Wayfire or Openbox |
 | `90-rpi500-led` | `/etc/NetworkManager/dispatcher.d/` | Flashes the power light while the hotspot is up |

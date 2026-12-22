@@ -346,6 +346,59 @@ def strip_ansi(s):
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x01\x02]", "", s)
 
 
+_wifi_info = {}
+
+
+def wifi_adapters():
+    """Every Wi-Fi adapter in the Pi, built-in first: dev, mac, usb, ap (can run a hotspot), label.
+    mac is the adapter's own hardware address, so a choice sticks even if wlan0 and wlan1 swap places."""
+    out = []
+    for path in sorted(glob.glob("/sys/class/net/*/phy80211")):
+        base = os.path.dirname(path)
+        dev = os.path.basename(base)
+        mac = read_file(path + "/macaddress").strip().lower()
+        if (dev, mac) not in _wifi_info:
+            usb = re.search(r"/usb\d", os.path.realpath(base + "/device")) is not None
+            _, info = run(["iw", "phy", read_file(path + "/name").strip(), "info"], 3)
+            can_ap = "Supported interface modes" not in info or re.search(r"^\s*\* AP$", info, re.M) is not None
+            maker = ""
+            if usb:
+                _, props = run(["udevadm", "info", "-q", "property", "-p", base], 3)
+                m = re.search(r"^ID_VENDOR_FROM_DATABASE=(.+)$", props, re.M)
+                maker = " ".join(m.group(1).split()[:2])[:18] if m else ""
+            label = f"USB{' ' + maker if maker else ' adapter'} ({dev})" if usb else f"Built-in ({dev})"
+            _wifi_info[dev, mac] = dict(dev=dev, mac=mac, usb=usb, ap=can_ap, label=label)
+        out.append(_wifi_info[dev, mac])
+    return sorted(out, key=lambda a: (a["usb"], a["dev"]))
+
+
+def wifi_state(active):
+    """What each adapter is doing. active: the output of nmcli -t -f NAME,DEVICE con show --active."""
+    ads = wifi_adapters()
+    want = (re.findall(r"^AP_ADAPTER=(.*)$", read_file(CONF), re.M) or [""])[-1].strip()
+    pick = next((a for a in ads if a["mac"] == want), None)
+    live = next((ln.split(":", 1)[1] for ln in active.splitlines() if ln.startswith(AP_CON + ":")), "")
+    joined = {}
+    for a in ads:
+        if a["dev"] == live:
+            continue
+        _, out = run(["iw", "dev", a["dev"], "link"], 3)
+        m = re.search(r"SSID: (.+)", out)
+        if m:
+            s = re.search(r"signal: (-?\d+) dBm", out)
+            joined[a["dev"]] = {"ssid": m.group(1).strip(), "signal": int(s.group(1)) if s else None}
+    chosen = pick or (ads[0] if ads else None)
+    dev = live or (chosen["dev"] if chosen else "wlan0")
+    # The hotspot's own address range is also a very common home one; two networks on it at once get mixed up.
+    clash = ""
+    if live:
+        net = AP_IP.rsplit(".", 1)[0] + "."
+        clash = next((n for n, al in psutil.net_if_addrs().items() if n != live and not n.startswith(("lo", "docker"))
+                      for x in al if x.family == socket.AF_INET and x.address.startswith(net)), "")
+    return {"adapters": ads, "ap_adapter": chosen["mac"] if chosen else "", "ap_missing": bool(want and not pick),
+            "ap_dev": dev, "ap_live": live, "ap_clash": clash, "joined": joined}
+
+
 def hotspot_clients(dev="wlan0"):
     """Devices joined to the hotspot, as dicts: mac, ip, name, signal, rx, tx, secs.
     Uses the Wi-Fi chip's own station list (exact join/leave), plus DHCP leases for names."""
@@ -918,20 +971,16 @@ class Poller(threading.Thread):
         self.net_hist.append((trx, ttx))
         d["nics"], d["net_hist"] = nics, list(self.net_hist)
 
-        _, out = run(["iw", "dev", "wlan0", "link"], 3)
-        m = re.search(r"SSID: (.+)", out)
-        d["ssid"] = m.group(1).strip() if m else ""
-        m = re.search(r"signal: (-?\d+) dBm", out)
-        d["signal"] = int(m.group(1)) if m else None
-        rc, out = run(["nmcli", "-t", "-f", "NAME", "con", "show", "--active"], 4)
+        rc, out = run(["nmcli", "-t", "-f", "NAME,DEVICE", "con", "show", "--active"], 4)
         d["nm"] = rc == 0
-        d["ap_on"] = AP_CON in out.splitlines() if rc == 0 else False
+        d.update(wifi_state(out if rc == 0 else ""))
+        d["ap_on"] = bool(d["ap_live"])
         load_ap_settings()
         d["ap_ssid"] = AP_SSID
         d["shelf_url"] = shelf_url()
         d["ap_keep_data"] = ap_keeps_mobile_data()
         d["ap_band"] = "a" if re.search(r"^AP_BAND=a", read_file(CONF), re.M) else "bg"
-        clients = hotspot_clients() if d["ap_on"] else []
+        clients = hotspot_clients(d["ap_dev"]) if d["ap_on"] else []
         self.visitors.update(clients, d["ap_on"], now)
         d["people"] = len(self.visitors.active)
 
@@ -1051,6 +1100,12 @@ def do_action(name, a):
         if problem:
             return None, problem
         return JOBS.start(f"Hotspot name → {ssid}", lambda job: run_helper("ap-set", ssid, pw, timeout=60)), None
+    if name == "ap-adapter":
+        ad = next((x for x in wifi_adapters() if x["mac"] == a.get("mac")), None)
+        if ad is None:
+            return None, "That Wi-Fi adapter isn't plugged in any more."
+        return JOBS.start(f"Hotspot adapter → {ad['label']}",
+                          lambda job: run_helper("ap-adapter", ad["mac"], timeout=90)), None
     if name == "ap-data":
         mode = a.get("mode")
         if mode not in ("keep", "share"):

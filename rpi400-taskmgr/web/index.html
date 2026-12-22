@@ -178,6 +178,10 @@ dialog::backdrop{background:#000a}
         <div><img class="qr" id="qr" alt="QR code to join the hotspot" src="/api/qr.svg"><div class="muted small" style="text-align:center">Scan with a phone camera to join</div></div>
       </div>
       <div class="muted small" style="margin-top:8px" id="apNote"></div>
+      <div class="needs-auth" style="margin-top:12px">
+        <label>Hotspot Wi-Fi adapter<br><select id="adSel" style="width:100%"></select></label>
+      </div>
+      <div class="warn small" id="adNote" style="margin-top:4px"></div>
       <div class="row needs-auth" style="margin-top:12px;justify-content:space-between">
         <label class="switch"><input type="checkbox" id="ledSw"><span class="trk"></span>Flash the green light while on</label>
         <button class="btn sm" id="ledTest">Test</button>
@@ -443,7 +447,7 @@ function renderOverview() {
 function renderNetwork() {
   $("#nics").innerHTML = (S.nics || []).map(n => {
     let extra = n.up ? "Connected" : "Not connected";
-    if (n.name.startsWith("wl")) extra = S.ap_on ? `Hosting ${esc(INFO.ssid)} · ${S.people} connected` : S.ssid ? `Joined “${esc(S.ssid)}”` + (S.signal != null ? ` · ${S.signal} dBm` : "") : "Not connected";
+    if (n.name.startsWith("wl")) { const j = (S.joined || {})[n.name]; extra = S.ap_live === n.name ? `Hosting ${esc(INFO.ssid)} · ${S.people} connected` : j ? `Joined “${esc(j.ssid)}”` + (j.signal != null ? ` · ${j.signal} dBm` : "") : "Not connected"; }
     return `<div class="card"><h3>${esc(n.name)} · ${esc(n.kind)}</h3>
       <div>${dot(n.up ? C.green : C.red, "LINK")}${dot(n.rx > 200 ? C.green : null, "RX")}${dot(n.tx > 200 ? C.amber : null, "TX")}</div>
       <div class="kv" style="margin-top:6px"><span>IP</span><span>${esc(n.ip || "no address")}</span><span>Now</span><span>↓ ${esc(n.rx_rate)} ↑ ${esc(n.tx_rate)}</span>
@@ -465,9 +469,35 @@ function renderHotspot() {
     $("#dataNote").textContent = S.ap_keep_data ? "Phones use the hotspot only to reach the Pi and The Shelf, and their mobile data for the internet."
       : "Devices on the hotspot use the Pi's own internet. Only useful when the Pi is online (for example by Ethernet).";
   }
+  renderAdapter();
   if (S.ap_ssid && S.ap_ssid !== INFO.ssid) refreshInfo();
   $("#peopleCount").textContent = S.ap_on ? S.people + " now" : "hotspot off";
 }
+let adBusy = false;
+function renderAdapter(force) {
+  const ads = S.adapters || [], sel = $("#adSel");
+  if (!adBusy && (force || document.activeElement !== sel)) {
+    const h = ads.map(a => `<option value="${esc(a.mac)}"${a.ap ? "" : " disabled"}>${esc(a.label)}${a.ap ? "" : " - no hotspot"}</option>`).join("") || "<option>No Wi-Fi adapter found</option>";
+    if (sel.dataset.h !== h) { sel.innerHTML = h; sel.dataset.h = h; }
+    if (ads.length) sel.value = S.ap_adapter;
+  }
+  const pick = ads.find(a => a.mac === S.ap_adapter), t = [];
+  if (S.ap_missing) t.push("The adapter you picked isn't plugged in, so the built-in Wi-Fi is used.");
+  else if (S.ap_live && pick && pick.dev !== S.ap_live) t.push(`The hotspot wouldn't start on the adapter you picked, so it's on ${S.ap_live}.`);
+  if (S.ap_clash) t.push(`${S.ap_clash} is on a network with the same address range as the hotspot, so devices may have trouble reaching the Pi.`);
+  $("#adNote").textContent = t.length ? "⚠ " + t.join(" ") : "";
+}
+$("#adSel").onchange = async () => {
+  const sel = $("#adSel"), a = (S.adapters || []).find(x => x.mac === sel.value);
+  sel.blur();
+  if (!a) return;
+  if (S.ap_on && a.dev !== S.ap_live) {
+    const j = (S.joined || {})[a.dev];
+    if (!confirm(`Move the hotspot to ${a.label}?\n\nIt restarts, so everyone on it (including you, if you're on this page over the hotspot) drops off for a few seconds.` + (j ? `\n\nThis disconnects that adapter from “${j.ssid}”.` : ""))) { renderAdapter(true); return; }
+  }
+  adBusy = true;
+  try { await act("ap-adapter", {mac:a.mac}, "Hotspot adapter → " + a.label); } finally { setTimeout(() => adBusy = false, 3000); }
+};
 let updWatching = false;
 async function watchUpdate(force) {
   if (updWatching && !force) return;
@@ -643,7 +673,7 @@ document.addEventListener("click", e => {
 });
 $("#apBtn").onclick = () => {
   if (S.ap_on) { if (confirm("Stop the hotspot? Anyone using this page over the hotspot will lose the connection.")) act("ap-down", {}, "Stop hotspot"); }
-  else if (confirm(`Start the ${INFO.ssid} hotspot?` + (S.ssid ? `\n\nThis disconnects Wi-Fi from “${S.ssid}”. If you're on this page over that Wi-Fi, join ${INFO.ssid} and open http://${INFO.ap_ip}:${INFO.port}` : ""))) act("ap-up", {}, "Start hotspot");
+  else if (confirm(`Start the ${INFO.ssid} hotspot?` + ((S.joined || {})[S.ap_dev] ? `\n\nThis disconnects Wi-Fi from “${S.joined[S.ap_dev].ssid}”. If you're on this page over that Wi-Fi, join ${INFO.ssid} and open http://${INFO.ap_ip}:${INFO.port}` : ""))) act("ap-up", {}, "Start hotspot");
 };
 let infoBusy = false;
 async function refreshInfo() {
