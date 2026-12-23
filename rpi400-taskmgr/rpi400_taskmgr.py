@@ -3356,10 +3356,12 @@ class App(tk.Tk):
                 ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
                 ("  Time  ", self._build_time), ("  Apps  ", self._build_apps),
                 ("  Pi settings  ", self._build_settings), ("  Power & lock  ", self._build_power)]
+        scrolling = (self._build_tools, self._build_time, self._build_settings, self._build_power)
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
-            builder(f)
+            # pages made of boxes scroll when they're taller than the window (the wheel handler moves them)
+            builder(self._scroll_page(f) if builder in scrolling else f)
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
         self._bind_keys()
         self._bind_wheel()
@@ -4194,6 +4196,32 @@ class App(tk.Tk):
         self.bind_all("<Delete>", lambda e: self._on_tab_idx() == 5 and self._not_typing(e) and self.act_site_off(), add="+")
         self.bind_all("<Shift-Delete>", lambda e: self._on_tab_idx() == 1 and self._not_typing(e) and self._kill(True))
         self.bind_all("<Escape>", lambda e: self.tree.focus_set() if e.widget is self.filter_entry else None)
+
+    def _scroll_page(self, parent):
+        """A frame that scrolls up and down inside parent when its contents are taller than the window."""
+        cv = tk.Canvas(parent, bg=C["bg"], highlightthickness=0, yscrollincrement=24)
+        sb = ttk.Scrollbar(parent, orient="vertical", command=cv.yview)
+        inner = tk.Frame(cv, bg=C["bg"])
+        win = cv.create_window(0, 0, window=inner, anchor="nw")
+
+        def fit(e=None):
+            cv.configure(scrollregion=(0, 0, cv.winfo_width(), max(inner.winfo_reqheight(), cv.winfo_height())))
+            tall = inner.winfo_reqheight() > cv.winfo_height() + 2
+            if tall and not sb.winfo_ismapped():
+                sb.pack(side="right", fill="y", before=cv)
+            elif not tall and sb.winfo_ismapped():
+                sb.pack_forget()
+                cv.yview_moveto(0)
+
+        def width(e):
+            cv.itemconfig(win, width=e.width)
+            cv.itemconfig(win, height=max(inner.winfo_reqheight(), e.height))   # boxes still fill a tall window
+            fit()
+        inner.bind("<Configure>", fit)
+        cv.bind("<Configure>", width)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        return inner
 
     # ---------- mouse wheel: one handler for the whole app
     WHEEL_ROWS = 3   # rows (or lines) per click of the wheel
