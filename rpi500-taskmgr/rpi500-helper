@@ -261,6 +261,7 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
         wifi-sec.pairwise ccmp
         wifi-sec.group ccmp
         wifi-sec.pmf disable
+        802-11-wireless.powersave 2
         connection.autoconnect no
     )
     if nmcli -t -f NAME con show | grep -qxF "$AP_CON"; then
@@ -268,6 +269,10 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
     else
         nmcli con add type wifi ifname "$AP_DEV" con-name "$AP_CON" ssid "$AP_SSID" "${props[@]}" >/dev/null
     fi
+}
+
+ap_nosleep() {   # Wi-Fi power saving makes a hotspot drop joins after a while ("tries and tries"), so keep it off
+    iw dev "${1:-$AP_DEV}" set power_save off >/dev/null 2>&1 || true
 }
 
 ap_start() {   # start the hotspot on AP_DEV, on the chosen band or else on 2.4 GHz
@@ -281,6 +286,7 @@ ap_start() {   # start the hotspot on AP_DEV, on the chosen band or else on 2.4 
     else
         return 1
     fi
+    ap_nosleep "$(ap_dev_live)"
     led_enabled && led_start >/dev/null
     return 0
 }
@@ -576,6 +582,29 @@ ap-band)
     fi
     ;;
 
+ap-restart)   # stop and start the hotspot again (fixes devices that can't join, without rebooting the Pi)
+    ap_is_up || { echo "The hotspot isn't on."; exit 1; }
+    live=$(ap_dev_live); AP_DEV="${live:-$AP_DEV}"
+    nmcli con down "$AP_CON" >/dev/null 2>&1
+    sleep 2
+    if ap_start; then echo "Hotspot restarted. Devices can join again."
+    else echo "The hotspot didn't come back. Press Start hotspot, or reboot."; exit 1; fi
+    ;;
+ap-check)   # what to look at when devices can't join the hotspot
+    live=$(ap_dev_live)
+    if [ -z "$live" ]; then echo "Hotspot: off"; exit 0; fi
+    echo "Hotspot: $AP_SSID on $live ($(band_name "$(ap_band)"))"
+    echo "Power saving: $(iw dev "$live" get power_save 2>/dev/null | sed 's/.*: //') (should be off)"
+    echo "Profile power saving: $(nmcli -g 802-11-wireless.powersave con show "$AP_CON" 2>/dev/null) (2 = off)"
+    echo "Devices joined now: $(iw dev "$live" station dump 2>/dev/null | grep -c '^Station')"
+    echo "DHCP leases handed out: $(cat /var/lib/NetworkManager/dnsmasq-"$live".leases 2>/dev/null | wc -l)"
+    echo "Clock: $(date '+%b %d, %Y %I:%M %p') · up $(uptime -p 2>/dev/null)"
+    echo "--- Wi-Fi chip messages (newest last):"
+    dmesg 2>/dev/null | grep -iE 'brcmf|ieee80211|cfg80211' | tail -8
+    echo "--- Hotspot log, last 30 minutes (newest last):"
+    journalctl -u NetworkManager --since "30 min ago" --no-pager -o cat 2>/dev/null \
+        | grep -iE "$live|$AP_CON|dnsmasq|sta|auth|assoc|dhcp" | tail -15
+    ;;
 ap-down)
     # Stop the hotspot and hand Wi-Fi back to your saved networks.
     # (Never use "nmcli device connect" here: it treats the hotspot as a network to join
@@ -1505,7 +1534,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi500-helper {clock-fix|clock-auto on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi500-helper {clock-fix|clock-auto on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

@@ -2803,6 +2803,9 @@ class App(tk.Tk):
         self.ap_btn = ttk.Button(h, text="📶  Start hotspot   (Ctrl+H)", style="Accent.TButton",
                                  command=self.act_toggle_hotspot)
         self.ap_btn.pack(fill="x", padx=10, pady=(4, 4))
+        self.ap_restart_btn = ttk.Button(h, text="↻  Restart hotspot (devices can't join?)",
+                                         command=self.act_restart_hotspot, state="disabled")
+        self.ap_restart_btn.pack(fill="x", padx=10, pady=(0, 4))
         ttk.Button(h, text="👥  Who's connected   (Ctrl+P)", command=self.open_people).pack(
             fill="x", padx=10, pady=(0, 6))
         info = tk.Frame(h, bg=C["panel"])
@@ -3484,6 +3487,12 @@ class App(tk.Tk):
             msg += (f"\n\nThis disconnects Wi-Fi from “{on['ssid']}”. If you're remoted in over that Wi-Fi, "
                     f"join {AP_SSID} and connect to {AP_IP} instead.")
         self.run_action("Start hotspot", lambda: run_helper("ap-up"), confirm=msg)
+
+    def act_restart_hotspot(self):
+        self.run_action("Restart hotspot", lambda: run_helper("ap-restart", timeout=60),
+                        confirm=f"Restart the {AP_SSID} hotspot?\n\nDevices on it drop off for a few seconds and then "
+                                "join again. Use it when phones or other devices keep trying and can't join. "
+                                "Nothing else on the Pi is restarted.")
 
     def act_governor(self):
         self._gov_touched = time.time()
@@ -4282,7 +4291,9 @@ class App(tk.Tk):
         if sd.get("ap_on"):
             self.t_ap.set(C["green"], f"Hotspot ON · {len(sd.get('clients', []))} connected")
             self.ap_btn.config(text="⏹  Stop hotspot   (Ctrl+H)")
+            self.ap_restart_btn.config(state="normal")
         else:
+            self.ap_restart_btn.config(state="disabled")
             self.t_ap.set(C["off"], "Hotspot off" if sd.get("nm", True) else "NetworkManager not found")
             self.ap_btn.config(text="📶  Start hotspot   (Ctrl+H)")
         if "fallback" in sd:
