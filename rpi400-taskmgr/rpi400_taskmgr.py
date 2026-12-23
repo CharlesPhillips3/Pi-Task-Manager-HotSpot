@@ -13,6 +13,7 @@ Tabs
   F5 AI         - a small AI that runs on the Pi
   F6 Web servers - every program serving a web page, turn on / off
   F7 Time       - clock, time zone, internet time, time servers, real-time clock, taskbar clock layout
+  F8 Apps       - one-click install / update of your apps and everyday apps, plus three little games
 
 Anything that needs root goes through /usr/local/bin/rpi400-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -22,6 +23,7 @@ import re
 import csv
 import json
 import queue
+import shlex
 import signal
 import select
 import fcntl
@@ -774,6 +776,123 @@ def time_status():
         time_status.zones = [z for z in out.splitlines() if z.strip()]
     d["zones"] = time_status.zones
     return d
+
+
+def builtin_wifi_state():
+    """(found, off, kept_off): the Pi's built-in Wi-Fi (not USB adapters), read from /sys and config.txt."""
+    kept = "rpi400-taskmgr built-in wifi off" in read_file(CFG_PATH)
+    for rk in glob.glob("/sys/class/rfkill/rfkill*"):
+        if read_file(rk + "/type").strip() != "wlan":
+            continue
+        if "/usb" in os.path.realpath(rk + "/device"):
+            continue
+        return True, read_file(rk + "/soft").strip() == "1", kept
+    return kept, kept, kept   # with the overlay on, the built-in Wi-Fi isn't there at all
+
+
+# ---------------------------------------------------------------- Apps tab: one-click installs
+GH = "https://github.com/CharlesPhillips3"
+# (id, icon, name, what it does, repo, install command run inside the downloaded folder, open: url or command)
+MY_APPS = (
+    ("pisnip", "✂", "PiSnip", "Snipping Tool for the Pi: snip, draw on and save the screen.", "pisnip",
+     "bash install.sh", "pisnip"),
+    ("tessera", "▦", "Tessera Office", "Office suite: documents, sheets, slides, mail, notes and a web builder.",
+     "tessera-office", "bash install.sh", "https://charlesphillips3.github.io/tessera-office/"),
+    ("backup", "💾", "Pi Backup Manager", "Whole-Pi backups to the disk you choose, on a schedule.", "pi-backup-manager",
+     "sudo bash install.sh", None),
+    ("launchfix", "🚀", "Launch Fixer", "Stops the “Execute File” question on desktop shortcuts.",
+     "raspberry-pi-launch-fixer", "bash install.sh", None),
+    ("pulse", "📈", "Claude Pulse", "Dashboard for Claude: status, model speed and usage resets.", "claude-pulse",
+     "bash install.sh", "http://localhost:8787/"),
+    ("perfsec", "🔒", "Pi-Performance / Security", "Auto-lock, log in once, and Pi clock settings.",
+     "pi-performance-security", "bash install.sh", None),
+    ("startup", "⏻", "PiStartup", "See everything that starts with the Pi and switch it off or on.", "Pi-Startup",
+     "bash install.sh", None),
+    ("poddeck", "⬢", "PodDeck", "Web dashboard for Podman containers.", "Pi-PodDeck-GUI", "bash install.sh", None),
+    ("piportal", "🖥", "PiPortal", "See and hear the Pi from any web browser.", "Remote-PI-HTML5", "./install.sh",
+     "http://localhost:6090/"),
+    ("shelf", "📚", "The Shelf", "Your own private SharePoint: files and pages on every device.", "the-shelf",
+     "bash install.sh", "http://localhost:8080/"),
+    ("ponlab", "⚡", "PON Lab", "AMI meter outage simulator.", "ponlab", "sudo ./install.sh", None),
+    ("ethshare", "🔌", "Ethernet Share", "Share the Pi's internet out of its Ethernet port.", "eth-share",
+     "mkdir -p ~/.local/share/applications && printf '[Desktop Entry]\\nType=Application\\nName=Ethernet Share\\n"
+     "Exec=python3 %s/eth_share.py\\nIcon=network-wired\\nCategories=Network;\\n' \"$PWD\" "
+     "> ~/.local/share/applications/eth-share.desktop && echo 'Added Ethernet Share to the menu (Internet).'",
+     "python3 ~/Apps/eth-share/eth_share.py"),
+    ("suite", "🗄", "Pi Server Suite", "Server Room hub plus the server apps you pick.", "pi-server-suite",
+     "bash 'Install Pi Server Suite.sh'", None),
+)
+# (id, icon, name, what it does, apt package, program it adds)
+APT_APPS = (
+    ("vlc", "🎬", "VLC", "Plays almost any video or music file.", "vlc", "vlc"),
+    ("gimp", "🎨", "GIMP", "Photo and picture editor.", "gimp", "gimp"),
+    ("libreoffice", "📝", "LibreOffice", "Word processor, spreadsheets and presentations.", "libreoffice", "libreoffice"),
+    ("firefox", "🦊", "Firefox", "Web browser.", "firefox", "firefox"),
+    ("imager", "💿", "Raspberry Pi Imager", "Put Raspberry Pi OS (and more) on SD cards and SSDs.", "rpi-imager", "rpi-imager"),
+    ("arduino", "♾", "Arduino IDE", "Write and upload programs to Arduino and ESP32 boards.", "arduino", "arduino"),
+)
+APPS_DIR = os.path.expanduser("~/Apps")
+
+
+def app_installed(app_id, repo=None, prog=None):
+    if prog and shutil.which(prog):
+        return True
+    return bool(repo) and os.path.isdir(os.path.join(APPS_DIR, repo))
+
+
+def open_terminal(title, script_text):
+    """Run a shell script in a terminal window, so installers can ask questions and show their progress."""
+    d = os.path.expanduser("~/.cache/rpi400-taskmgr")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, re.sub(r"[^A-Za-z0-9_-]", "_", title) + ".sh")
+    with open(path, "w") as f:
+        f.write(script_text)
+    for term, args in (("lxterminal", ["-t", title, "-e", f"bash {shlex.quote(path)}"]),
+                       ("x-terminal-emulator", ["-e", "bash", path]), ("foot", ["-T", title, "bash", path]),
+                       ("xterm", ["-T", title, "-e", "bash", path])):
+        if shutil.which(term):
+            subprocess.Popen([term] + args, start_new_session=True)
+            return True
+    return False
+
+
+def repo_install_script(name, repo, cmd):
+    url = f"{GH}/{repo}"
+    return f"""#!/bin/bash
+# {name}: download (or update) from GitHub into ~/Apps/{repo}, then run its own installer
+trap 'echo; read -rp "Press Enter to close this window " _' EXIT
+echo "== {name}"
+sudo -n {HELPER} clock-fix quiet 2>/dev/null   # a wrong date makes the download fail
+set -e
+mkdir -p "$HOME/Apps"; cd "$HOME/Apps"
+if command -v git >/dev/null; then
+    if [ -d {shlex.quote(repo)}/.git ] && git -C {shlex.quote(repo)} pull --ff-only; then
+        echo "== Updated to the newest version"
+    else
+        rm -rf {shlex.quote(repo)}; git clone --depth 1 {url}.git {shlex.quote(repo)}
+    fi
+else
+    rm -rf {shlex.quote(repo)}; mkdir {shlex.quote(repo)}
+    curl -fsSL {url}/archive/HEAD.tar.gz | tar -xz -C {shlex.quote(repo)} --strip-components=1
+fi
+cd {shlex.quote(repo)}
+echo "== Running its installer: {cmd.replace('"', "'")}"
+{cmd}
+echo; echo "== {name} is installed."
+"""
+
+
+def apt_install_script(name, pkg, remove=False):
+    verb = "remove" if remove else "install"
+    return f"""#!/bin/bash
+trap 'echo; read -rp "Press Enter to close this window " _' EXIT
+echo "== {'Removing' if remove else 'Installing'} {name}"
+sudo -n {HELPER} clock-fix quiet 2>/dev/null
+set -e
+{'' if remove else 'sudo apt-get update'}
+sudo apt-get {verb} -y {shlex.quote(pkg)}
+echo; echo "== Done."
+"""
 
 
 def fmt_dur(sec):
@@ -2611,6 +2730,349 @@ def apply_style(root):
 
 
 # ---------------------------------------------------------------- main window
+
+# ---------------------------------------------------------------- built-in games (simple, keyboard only)
+class GameWindow(tk.Toplevel):
+    """Base for the little games: a canvas, a score line, P to pause, Enter to restart, Esc to close."""
+    W, H, TICK, TITLE, HELP = 600, 440, 100, "Game", ""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.title(self.TITLE)
+        self.configure(bg=C["panel"])
+        self.resizable(False, False)
+        self.info = tk.Label(self, text="", bg=C["panel"], fg=C["fg"], font=FONT_B, anchor="w")
+        self.info.pack(fill="x", padx=10, pady=(8, 2))
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, bg="#0b1020", highlightthickness=0)
+        self.cv.pack(padx=10)
+        tk.Label(self, text=self.HELP + "   ·   P pause · Enter new game · Esc close", bg=C["panel"], fg=C["dim"],
+                 font=FONT_S).pack(fill="x", padx=10, pady=(2, 8))
+        self.keys = set()
+        self.bind("<KeyPress>", self._down)
+        self.bind("<KeyRelease>", lambda e: self.keys.discard(e.keysym))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.best = 0
+        self._job = None
+        self.new_game()
+        self.after(100, lambda: self.winfo_exists() and self.focus_force())
+
+    def _down(self, e):
+        k = e.keysym
+        if k in ("p", "P"):
+            self.paused = not self.paused
+            return
+        if k == "Return":
+            self.new_game()
+            return
+        self.keys.add(k)
+        self.key(k)
+
+    def key(self, k):
+        pass
+
+    def new_game(self):
+        self.score, self.over, self.paused = 0, False, False
+        self.reset()
+        if self._job:
+            self.after_cancel(self._job)
+        self._loop()
+
+    def _loop(self):
+        if not self.winfo_exists():
+            return
+        if not self.over and not self.paused:
+            self.step()
+        self.cv.delete("all")
+        self.draw()
+        if self.over:
+            self.best = max(self.best, self.score)
+            self.cv.create_text(self.W / 2, self.H / 2, text="GAME OVER", fill="#ff6b6b", font=(FAM, 28, "bold"))
+            self.cv.create_text(self.W / 2, self.H / 2 + 36, text="Enter to play again", fill="#ffffff", font=FONT_B)
+        elif self.paused:
+            self.cv.create_text(self.W / 2, self.H / 2, text="PAUSED", fill="#ffffff", font=(FAM, 24, "bold"))
+        self.info.config(text=f"{self.TITLE}    Score {self.score}    Best {max(self.best, self.score)}" + self.extra())
+        self._job = self.after(self.speed(), self._loop)
+
+    def speed(self):
+        return self.TICK
+
+    def extra(self):
+        return ""
+
+
+class SnakeGame(GameWindow):
+    """Snake: eat the apples, grow longer, don't hit the walls or yourself."""
+    TITLE, HELP, CELL = "Snake", "Arrow keys steer", 20
+    W, H = 600, 440
+
+    def reset(self):
+        self.cols, self.rows = self.W // self.CELL, self.H // self.CELL
+        cx, cy = self.cols // 2, self.rows // 2
+        self.body = [(cx - i, cy) for i in range(4)]
+        self.dir = self.next_dir = (1, 0)
+        self.grow, self.level = 0, 1
+        self.food = self._free()
+
+    def _free(self):
+        import random
+        while True:
+            p = (random.randrange(1, self.cols - 1), random.randrange(1, self.rows - 1))
+            if p not in self.body:
+                return p
+
+    def key(self, k):
+        d = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}.get(k)
+        if d and (d[0] != -self.dir[0] or d[1] != -self.dir[1]):
+            self.next_dir = d
+
+    def speed(self):
+        return max(45, 130 - self.level * 10)
+
+    def extra(self):
+        return f"    Level {self.level}    Length {len(self.body)}"
+
+    def step(self):
+        self.dir = self.next_dir
+        hx, hy = self.body[0][0] + self.dir[0], self.body[0][1] + self.dir[1]
+        if not (0 < hx < self.cols - 1 and 0 < hy < self.rows - 1) or (hx, hy) in self.body[:-1]:
+            self.over = True
+            return
+        self.body.insert(0, (hx, hy))
+        if (hx, hy) == self.food:
+            self.score += 10 * self.level
+            self.grow += 3
+            self.food = self._free()
+            if self.score >= self.level * 100:
+                self.level += 1
+        if self.grow:
+            self.grow -= 1
+        else:
+            self.body.pop()
+
+    def draw(self):
+        c, cv = self.CELL, self.cv
+        cv.create_rectangle(0, 0, self.W, c, fill="#3b4a7a", width=0)
+        cv.create_rectangle(0, self.H - c, self.W, self.H, fill="#3b4a7a", width=0)
+        cv.create_rectangle(0, 0, c, self.H, fill="#3b4a7a", width=0)
+        cv.create_rectangle(self.W - c, 0, self.W, self.H, fill="#3b4a7a", width=0)
+        fx, fy = self.food
+        cv.create_oval(fx * c + 3, fy * c + 3, fx * c + c - 3, fy * c + c - 3, fill="#ff5d5d", width=0)
+        for i, (x, y) in enumerate(self.body):
+            cv.create_rectangle(x * c + 1, y * c + 1, x * c + c - 1, y * c + c - 1,
+                                fill="#ffd34d" if i == 0 else "#7ad36b", width=0)
+
+
+class HopperGame(GameWindow):
+    """Road Hopper: get the frog across the road and the river to a free spot at the top."""
+    TITLE, HELP, TICK = "Road Hopper", "Arrow keys hop", 50
+    W, H, S = 600, 480, 40   # 12 rows of 40 px
+
+    def reset(self):
+        self.lives, self.homes, self.level = 3, [False] * 5, 1
+        self._lanes()
+        self._frog_home()
+
+    def _lanes(self):
+        import random
+        sp = 1 + (self.level - 1) * 0.35
+        # row: (kind, speed px/tick, length px, gap px)
+        self.lane_def = {10: ("car", 2.0 * sp, 60, 170), 9: ("car", -2.6 * sp, 50, 200), 8: ("car", 3.2 * sp, 80, 230),
+                         7: ("car", -2.2 * sp, 50, 150), 5: ("log", 1.4 * sp, 140, 120), 4: ("log", -1.8 * sp, 100, 140),
+                         3: ("log", 1.1 * sp, 180, 130), 2: ("log", -1.5 * sp, 120, 120)}
+        self.objs = {}
+        for row, (kind, v, ln, gap) in self.lane_def.items():
+            x, lst = random.randrange(0, gap), []
+            while x < self.W + ln:
+                lst.append(x)
+                x += ln + gap
+            self.objs[row] = lst
+
+    def _frog_home(self):
+        self.fx, self.fy = self.W / 2 - self.S / 2, 11
+
+    def key(self, k):
+        if self.over or self.paused:
+            return
+        if k == "Up":
+            self.fy -= 1
+            self.score += 5
+        elif k == "Down" and self.fy < 11:
+            self.fy += 1
+        elif k == "Left":
+            self.fx = max(0, self.fx - self.S)
+        elif k == "Right":
+            self.fx = min(self.W - self.S, self.fx + self.S)
+        if self.fy <= 1:
+            self._at_top()
+
+    def _at_top(self):
+        slot = int((self.fx + self.S / 2) // (self.W / 5))
+        if 0 <= slot < 5 and not self.homes[slot] and self.fy == 1:
+            self.homes[slot] = True
+            self.score += 50
+            if all(self.homes):
+                self.score += 200
+                self.level += 1
+                self.homes = [False] * 5
+                self._lanes()
+            self._frog_home()
+        else:
+            self._die()
+
+    def _die(self):
+        self.lives -= 1
+        if self.lives <= 0:
+            self.over = True
+        else:
+            self._frog_home()
+
+    def extra(self):
+        return f"    Lives {self.lives}    Level {self.level}"
+
+    def step(self):
+        for row, (kind, v, ln, gap) in self.lane_def.items():
+            span = len(self.objs[row]) * (ln + gap)
+            self.objs[row] = [((x + v + ln) % span) - ln for x in self.objs[row]]
+        row = self.fy
+        if row in self.lane_def:
+            kind, v, ln, _ = self.lane_def[row]
+            hit = any(x < self.fx + self.S - 8 and self.fx + 8 < x + ln for x in self.objs[row])
+            if kind == "car" and hit:
+                self._die()
+            elif kind == "log":
+                if not hit:
+                    self._die()
+                else:
+                    self.fx += v
+                    if self.fx < -10 or self.fx > self.W - self.S + 10:
+                        self._die()
+
+    def draw(self):
+        cv, S, W = self.cv, self.S, self.W
+        cv.create_rectangle(0, 0, W, 2 * S, fill="#1f5130", width=0)            # top bank with 5 spots
+        for i in range(5):
+            x0 = i * W / 5 + W / 10 - S / 2
+            cv.create_rectangle(x0, S + 2, x0 + S, 2 * S - 2, fill="#0e2f6b" if not self.homes[i] else "#3a8f3a", width=0)
+            if self.homes[i]:
+                cv.create_oval(x0 + 6, S + 8, x0 + S - 6, 2 * S - 8, fill="#7ad36b", width=0)
+        cv.create_rectangle(0, 2 * S, W, 6 * S, fill="#123a8c", width=0)         # river rows 2-5
+        cv.create_rectangle(0, 6 * S, W, 7 * S, fill="#4a3f6b", width=0)         # safe strip
+        cv.create_rectangle(0, 7 * S, W, 11 * S, fill="#2b2b2b", width=0)        # road rows 7-10
+        for r in (8, 9, 10):
+            for x in range(0, W, 60):
+                cv.create_line(x, r * S, x + 30, r * S, fill="#777777", dash=(4, 4))
+        cv.create_rectangle(0, 11 * S, W, 12 * S, fill="#4a3f6b", width=0)       # start strip
+        colors = ("#e74c3c", "#f1c40f", "#3498db", "#e67e22")
+        for row, (kind, v, ln, _) in self.lane_def.items():
+            for x in self.objs[row]:
+                y = row * S
+                if kind == "car":
+                    cv.create_rectangle(x, y + 7, x + ln, y + S - 7, fill=colors[row % 4], width=0)
+                    cv.create_rectangle(x + (ln - 14 if v > 0 else 4), y + 10, x + (ln - 4 if v > 0 else 14),
+                                        y + S - 10, fill="#cfe8ff", width=0)
+                else:
+                    cv.create_rectangle(x, y + 6, x + ln, y + S - 6, fill="#8b5a2b", outline="#5e3b1a")
+        x, y = self.fx, self.fy * S
+        cv.create_oval(x + 6, y + 6, x + S - 6, y + S - 6, fill="#46d160", outline="#1e7a2f", width=2)
+        cv.create_oval(x + 11, y + 9, x + 17, y + 15, fill="white", width=0)
+        cv.create_oval(x + S - 17, y + 9, x + S - 11, y + 15, fill="white", width=0)
+
+
+class ParaGame(GameWindow):
+    """Para Defense: turn the gun and shoot helicopters and paratroopers before four of them land."""
+    TITLE, HELP, TICK = "Para Defense", "← → turn the gun · Space fires", 33
+    W, H = 640, 440
+
+    def reset(self):
+        self.angle, self.bullets, self.helis, self.troops, self.landed, self.t = 90.0, [], [], [], [], 0
+        self.cool = 0
+
+    def extra(self):
+        return f"    Landed {len(self.landed)} of 4"
+
+    def step(self):
+        import math
+        import random
+        self.t += 1
+        if "Left" in self.keys:
+            self.angle = min(170, self.angle + 3)
+        if "Right" in self.keys:
+            self.angle = max(10, self.angle - 3)
+        self.cool = max(0, self.cool - 1)
+        if "space" in self.keys and not self.cool:
+            a = math.radians(self.angle)
+            self.bullets.append([self.W / 2 + math.cos(a) * 34, self.H - 40 - math.sin(a) * 34,
+                                 math.cos(a) * 9, -math.sin(a) * 9])
+            self.cool = 6
+            self.score = max(0, self.score - 1)
+        if random.random() < 0.018 + min(self.t, 3000) / 150000:
+            left = random.random() < 0.5
+            self.helis.append([-60 if left else self.W + 60, random.randrange(30, 120), 2.2 if left else -2.2])
+        for h in self.helis:
+            h[0] += h[2]
+            if 60 < h[0] < self.W - 60 and abs(h[0] - self.W / 2) > 50 and random.random() < 0.012:
+                self.troops.append([h[0], h[1] + 20, False])
+        self.helis = [h for h in self.helis if -80 < h[0] < self.W + 80]
+        for tr in self.troops:
+            tr[1] += 1.0 if tr[2] is False else 2.5
+        ground = self.H - 20
+        for tr in list(self.troops):
+            if tr[1] >= ground:
+                self.troops.remove(tr)
+                self.landed.append(tr[0])
+        for b in self.bullets:
+            b[0] += b[2]
+            b[1] += b[3]
+        self.bullets = [b for b in self.bullets if 0 < b[0] < self.W and b[1] > 0]
+        for b in list(self.bullets):
+            for h in list(self.helis):
+                if abs(b[0] - h[0]) < 30 and abs(b[1] - h[1]) < 14:
+                    self.helis.remove(h)
+                    self.score += 10
+                    b[1] = -99
+            for tr in list(self.troops):
+                if abs(b[0] - tr[0]) < 14 and tr[1] - 26 < b[1] < tr[1] + 6:
+                    if b[1] < tr[1] - 10 and tr[2] is False:   # hit the parachute: they fall fast
+                        tr[2] = True
+                        self.score += 3
+                    else:
+                        self.troops.remove(tr)
+                        self.score += 5
+                    b[1] = -99
+        self.bullets = [b for b in self.bullets if b[1] > 0]
+        if len(self.landed) >= 4:
+            self.over = True
+
+    def draw(self):
+        import math
+        cv, W, H = self.cv, self.W, self.H
+        cv.create_rectangle(0, H - 20, W, H, fill="#2e6b2e", width=0)
+        cv.create_rectangle(W / 2 - 30, H - 40, W / 2 + 30, H - 20, fill="#7f8c8d", width=0)
+        a = math.radians(self.angle)
+        cv.create_line(W / 2, H - 40, W / 2 + math.cos(a) * 34, H - 40 - math.sin(a) * 34, fill="#ecf0f1", width=7)
+        cv.create_oval(W / 2 - 12, H - 52, W / 2 + 12, H - 28, fill="#bdc3c7", width=0)
+        for h in self.helis:
+            x, y, v = h
+            cv.create_oval(x - 24, y - 9, x + 18, y + 9, fill="#e67e22", width=0)
+            cv.create_line(x + (18 if v < 0 else -24), y, x + (34 if v < 0 else -40), y - 4, fill="#e67e22", width=4)
+            blade = 30 if (self.t // 2) % 2 else 18
+            cv.create_line(x - blade, y - 13, x + blade, y - 13, fill="#ecf0f1", width=2)
+        for x, y, falling in self.troops:
+            if not falling:
+                cv.create_arc(x - 13, y - 30, x + 13, y - 6, start=0, extent=180, fill="#ecf0f1", outline="")
+                cv.create_line(x - 12, y - 18, x, y - 4, fill="#bdc3c7")
+                cv.create_line(x + 12, y - 18, x, y - 4, fill="#bdc3c7")
+            cv.create_rectangle(x - 3, y - 6, x + 3, y + 4, fill="#3498db", width=0)
+        for x in self.landed:
+            cv.create_rectangle(x - 3, H - 30, x + 3, H - 20, fill="#3498db", width=0)
+        for b in self.bullets:
+            cv.create_oval(b[0] - 2, b[1] - 2, b[0] + 2, b[1] + 2, fill="#f1c40f", width=0)
+
+
+GAMES = (("snake", "🐍", "Snake", "Eat the apples and grow. Don't hit the walls or your tail.", SnakeGame),
+         ("hopper", "🐸", "Road Hopper", "Hop the frog across the busy road and the river to the top.", HopperGame),
+         ("para", "🪂", "Para Defense", "Turn the gun and shoot helicopters and paratroopers before 4 land.", ParaGame))
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -2646,7 +3108,7 @@ class App(tk.Tk):
         self._ai_models_seen = None
 
         self.status_var = tk.StringVar(
-            value="F1–F7 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
+            value="F1–F8 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
                   "Ctrl+H hotspot · Ctrl+U update · Ctrl+Q quit")
 
         self._build_header()
@@ -2662,7 +3124,7 @@ class App(tk.Tk):
         self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         tabs = [("  Overview  ", self._build_overview), ("  Processes  ", self._build_processes),
                 ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
-                ("  Time  ", self._build_time)]
+                ("  Time  ", self._build_time), ("  Apps  ", self._build_apps)]
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
@@ -3003,6 +3465,15 @@ class App(tk.Tk):
             fill="x", padx=10, pady=(6, 0))
         note(b, "Rescue restarts Bluetooth and reconnects your paired mouse/keyboard. "
                 "Lost your mouse? Ctrl+Alt+B opens pairing from anywhere, keyboard only.")
+        wrow = tk.Frame(b, bg=C["panel"])
+        wrow.pack(fill="x", padx=10, pady=(0, 2))
+        self.wifi_bi_switch = ToggleSwitch(wrow, "Built-in Wi-Fi", True, command=self.act_wifi_builtin)
+        self.wifi_bi_switch.pack(side="left")
+        self.wifi_bi_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(wrow, text="keep off after restart", variable=self.wifi_bi_keep).pack(side="right")
+        self._wifi_bi_busy = 0.0
+        note(b, "Wi-Fi and Bluetooth share one radio. Switch the built-in Wi-Fi off if your Bluetooth mouse, "
+                "keyboard or headphones stutter. A USB Wi-Fi adapter keeps working.")
         if IS_PI5:   # NVMe SSD at full speed (PCIe Gen 3); compact, so the row keeps its height
             n = panel(col)
             n.pack(fill="both", expand=True, pady=(6, 0))
@@ -3476,7 +3947,7 @@ class App(tk.Tk):
 
     # ---------- keys
     def _bind_keys(self):
-        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7")):
+        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8")):
             self.bind_all(f"<{key}>", lambda e, i=i: self.nb.select(i))
             self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, i=i: self.nb.select(i))
         self.bind_all("<Control-m>", lambda e: self._not_typing(e) and self.act_clean_memory())
@@ -3809,6 +4280,138 @@ class App(tk.Tk):
         self._tb_preview()
         self.act_tb_apply()
 
+    # ---------- Apps
+    def _build_apps(self, f):
+        outer = tk.Frame(f, bg=C["bg"])
+        outer.pack(fill="both", expand=True, padx=6, pady=6)
+        cv = tk.Canvas(outer, bg=C["bg"], highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        inner = tk.Frame(cv, bg=C["bg"])
+        win = cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfig(win, width=e.width))
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for w in (cv, inner):
+            w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
+            w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
+            w.bind("<MouseWheel>", lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self._apps_canvas = cv
+        self.app_cards = {}
+
+        def section(title, sub):
+            tk.Label(inner, text=title, bg=C["bg"], fg=C["accent"], font=(FAM, 13, "bold"), anchor="w").pack(
+                fill="x", padx=4, pady=(8, 0))
+            tk.Label(inner, text=sub, bg=C["bg"], fg=C["dim"], font=FONT_S, anchor="w", justify="left").pack(
+                fill="x", padx=4, pady=(0, 4))
+            g = tk.Frame(inner, bg=C["bg"])
+            g.pack(fill="x")
+            for c in range(3):
+                g.columnconfigure(c, weight=1, uniform="apps")
+            return g
+
+        def card(g, i, icon, name, desc):
+            p = panel(g)
+            p.grid(row=i // 3, column=i % 3, sticky="nsew", padx=(0, 6) if i % 3 < 2 else 0, pady=(0, 6))
+            top = tk.Frame(p, bg=C["panel"])
+            top.pack(fill="x", padx=10, pady=(8, 0))
+            tk.Label(top, text=icon, bg=C["panel"], fg=C["fg"], font=(FAM, 20)).pack(side="left")
+            tk.Label(top, text=name, bg=C["panel"], fg=C["fg"], font=(FAM, 11, "bold"), anchor="w").pack(
+                side="left", padx=8)
+            st = tk.Label(top, text="", bg=C["panel"], fg=C["dim"], font=FONT_S)
+            st.pack(side="right")
+            tk.Label(p, text=desc, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=300,
+                     anchor="w").pack(fill="x", padx=10, pady=(2, 4))
+            row = tk.Frame(p, bg=C["panel"])
+            row.pack(fill="x", padx=10, pady=(0, 8))
+            for w in (p, top, row):
+                w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
+                w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
+            return st, row
+
+        g = section("Your apps", "From your GitHub. Install downloads the app into the Apps folder in your home "
+                                 "folder and runs its own installer in a window; press it again to update.")
+        for i, (aid, icon, name, desc, repo, cmd, opener) in enumerate(MY_APPS):
+            st, row = card(g, i, icon, name, desc)
+            btn = ttk.Button(row, text="⬇ Install", style="Accent.TButton",
+                             command=lambda a=(name, repo, cmd): self.act_app_install(*a))
+            btn.pack(side="left")
+            if opener:
+                ttk.Button(row, text="Open", command=lambda o=opener: self.act_app_open(o)).pack(side="left", padx=6)
+            self.link_label(row, "GitHub", lambda r=repo: webbrowser.open(f"{GH}/{r}")).pack(side="right")
+            self.app_cards[aid] = (st, btn, repo, opener if opener and not opener.startswith(("http", "python3")) else None)
+
+        g = section("Everyday apps", "From Raspberry Pi OS. Installs with apt in a window (it may ask for your password).")
+        for i, (aid, icon, name, desc, pkg, prog) in enumerate(APT_APPS):
+            st, row = card(g, i, icon, name, desc)
+            btn = ttk.Button(row, text="⬇ Install", style="Accent.TButton",
+                             command=lambda a=(name, pkg, prog): self.act_apt_install(*a))
+            btn.pack(side="left")
+            ttk.Button(row, text="Open", command=lambda pr=prog: self.act_app_open(pr)).pack(side="left", padx=6)
+            self.app_cards[aid] = (st, btn, None, prog)
+
+        g = section("Games", "Built in, nothing to download. Keyboard only.")
+        for i, (gid, icon, name, desc, cls) in enumerate(GAMES):
+            st, row = card(g, i, icon, name, desc)
+            ttk.Button(row, text="▶ Play", style="Accent.TButton",
+                       command=lambda k=cls: self.act_game(k)).pack(side="left")
+        self._apps_refreshed = 0.0
+
+    def _update_apps(self, sd=None):
+        if self._on_tab_idx() != 7 or time.time() - self._apps_refreshed < 5:
+            return
+        self._apps_refreshed = time.time()
+        for aid, (st, btn, repo, prog) in self.app_cards.items():
+            have = app_installed(aid, repo, prog)
+            st.config(text="✔ installed" if have else "", fg=C["green"])
+            if repo:
+                btn.config(text="⟳ Update" if have else "⬇ Install")
+            else:
+                btn.config(text="✔ Installed" if have else "⬇ Install", state="disabled" if have else "normal")
+
+    def act_app_install(self, name, repo, cmd):
+        have = os.path.isdir(os.path.join(APPS_DIR, repo))
+        if not messagebox.askyesno(APP_NAME, f"{'Update' if have else 'Install'} {name} from GitHub?\n\n"
+                                             f"It's downloaded into {APPS_DIR}/{repo} and its own installer runs "
+                                             "in a terminal window, where you can follow it (and type your password "
+                                             "if it asks).", parent=self):
+            return
+        if not open_terminal(f"Install {name}", repo_install_script(name, repo, cmd)):
+            messagebox.showwarning(APP_NAME, "Couldn't open a terminal window (no lxterminal, foot or xterm found).",
+                                   parent=self)
+            return
+        self.log(f"⬇ {'Updating' if have else 'Installing'} {name} (see its window)")
+        self._apps_refreshed = 0.0
+
+    def act_apt_install(self, name, pkg, prog):
+        if not messagebox.askyesno(APP_NAME, f"Install {name} from Raspberry Pi OS?\n\nIt opens a terminal window "
+                                             "and runs apt. It can take a few minutes.", parent=self):
+            return
+        if open_terminal(f"Install {name}", apt_install_script(name, pkg)):
+            self.log(f"⬇ Installing {name} (see its window)")
+        else:
+            messagebox.showwarning(APP_NAME, "Couldn't open a terminal window.", parent=self)
+
+    def act_app_open(self, what):
+        if what.startswith("http"):
+            webbrowser.open(what)
+            return
+        cmd = os.path.expanduser(what)
+        prog = shlex.split(cmd)[0]
+        if not shutil.which(prog):
+            messagebox.showinfo(APP_NAME, "It isn't installed yet (or it's in the menu under another name). "
+                                          "Press Install first.", parent=self)
+            return
+        try:
+            subprocess.Popen(shlex.split(cmd), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            messagebox.showwarning(APP_NAME, f"Couldn't start it: {e}", parent=self)
+
+    def act_game(self, cls):
+        cls(self)
+
     # ---------- Web servers
     def _build_sites(self, f):
         self.sites, self._sites_busy = {}, False
@@ -3999,6 +4602,26 @@ class App(tk.Tk):
             msg += (f"\n\nThis disconnects Wi-Fi from “{on['ssid']}”. If you're remoted in over that Wi-Fi, "
                     f"join {AP_SSID} and connect to {AP_IP} instead.")
         self.run_action("Start hotspot", lambda: run_helper("ap-up"), confirm=msg)
+
+    def act_wifi_builtin(self, on):
+        self._wifi_bi_busy = time.time()
+        keep = self.wifi_bi_keep.get()
+        if not on:
+            sd = self.slow.get()
+            msg = ("Switch off the built-in Wi-Fi?\n\nBluetooth gets the radio to itself. The Pi loses any Wi-Fi "
+                   "network it's on through the built-in Wi-Fi")
+            if sd.get("ap_on"):
+                msg += ", and the hotspot stops if it's using the built-in Wi-Fi"
+            msg += (". Ethernet and USB Wi-Fi adapters keep working." +
+                    ("\n\nIt stays off after restarts until you switch it back on." if keep else ""))
+            if not messagebox.askyesno(APP_NAME, msg, parent=self):
+                self.wifi_bi_switch.set(True)
+                return
+            args = ("wifi-builtin", "off") + (("keep",) if keep else ())
+        else:
+            args = ("wifi-builtin", "on")
+        self.run_action("Built-in Wi-Fi " + ("ON" if on else "OFF" + (" (kept off)" if keep else "")),
+                        lambda: run_helper(*args), on_done=lambda rc: setattr(self, "_wifi_bi_busy", 0.0))
 
     def act_restart_hotspot(self):
         self.run_action("Restart hotspot", lambda: run_helper("ap-restart", timeout=60),
@@ -4611,7 +5234,7 @@ class App(tk.Tk):
         self.hdr_people.config(text=f"👥 {n} on hotspot" if sd.get("ap_on") else "👥 hotspot off",
                                fg=C["green"] if n else C["fg"])
         for fn in (self._update_overview, self._update_network, self._update_tools, self._update_header,
-                   self._update_ai, self._update_time):
+                   self._update_ai, self._update_time, self._update_apps):
             try:
                 fn(sd)
             except Exception as e:  # noqa
@@ -4800,6 +5423,10 @@ class App(tk.Tk):
             self.client_tree.item(c["mac"], values=(c.get("ip") or "…", c["mac"], c.get("name") or "—"))
 
     def _update_tools(self, sd):
+        if time.time() - self._wifi_bi_busy > 6:
+            found, off, kept = builtin_wifi_state()
+            self.wifi_bi_switch.set(not off)
+            self.wifi_bi_keep.set(kept)
         if sd.get("ap_on"):
             self.t_ap.set(C["green"], f"Hotspot ON · {len(sd.get('clients', []))} connected")
             self.ap_btn.config(text="⏹  Stop hotspot   (Ctrl+H)")

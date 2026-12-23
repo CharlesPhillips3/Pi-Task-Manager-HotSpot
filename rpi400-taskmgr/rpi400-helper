@@ -834,6 +834,46 @@ rtc-charge)   # rtc-charge on|off|status — charge the clock battery (only for 
     *) echo "usage: rpi400-helper rtc-charge on|off|status"; exit 2 ;;
     esac
     ;;
+wifi-builtin)   # wifi-builtin off [keep] | on | status — the built-in Wi-Fi only (USB adapters keep working)
+    # Wi-Fi and Bluetooth share one radio chip on a Pi, so switching Wi-Fi off gives Bluetooth the radio to itself.
+    WB_BEGIN="# >>> rpi400-taskmgr built-in wifi off >>>"; WB_END="# <<< rpi400-taskmgr built-in wifi off <<<"
+    rk=""
+    for d in $(wifi_devs); do
+        wifi_usb "$d" && continue
+        for r in "$SYSFS/class/net/$d/phy80211"/rfkill*; do [ -e "$r" ] && rk="${r##*/rfkill}"; done
+        [ -n "$rk" ] && { set_conf WIFI_BUILTIN_RFKILL "$rk"; break; }
+    done
+    [ -n "$rk" ] || rk="$(conf_get WIFI_BUILTIN_RFKILL)"   # the interface disappears while it's blocked
+    blocked() { [ -n "$rk" ] && [ "$(cat "$SYSFS/class/rfkill/rfkill$rk/soft" 2>/dev/null)" = 1 ]; }
+    kept() { grep -qxF "$WB_BEGIN" "$CFG"; }
+    case "${2:-status}" in
+    off)
+        [ -n "$rk" ] || { kept && { echo "The built-in Wi-Fi is already off (until you switch it on)."; exit 0; }
+                          echo "Couldn't find the built-in Wi-Fi."; exit 1; }
+        live=$(ap_dev_live)
+        if [ -n "$live" ] && ! wifi_usb "$live"; then nmcli con down "$AP_CON" >/dev/null 2>&1; led_stop >/dev/null; echo "Stopped the hotspot (it was using the built-in Wi-Fi)."; fi
+        rfkill block "$rk" && echo "Built-in Wi-Fi is off. Bluetooth has the radio to itself."
+        if [ "${3:-}" = keep ]; then
+            ovl=disable-wifi; is_pi5 && ovl=disable-wifi-pi5
+            cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${WB_BEGIN}\$/,/^${WB_END}\$/d" "$CFG"
+            printf '%s\n[all]\ndtoverlay=%s\n%s\n' "$WB_BEGIN" "$ovl" "$WB_END" >> "$CFG"
+            echo "It stays off after restarts too."
+        fi
+        ;;
+    on)
+        if kept; then cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${WB_BEGIN}\$/,/^${WB_END}\$/d" "$CFG"; fi
+        if [ -n "$rk" ] && [ -e "$SYSFS/class/rfkill/rfkill$rk" ]; then
+            rfkill unblock "$rk"; nmcli radio wifi on >/dev/null 2>&1
+            echo "Built-in Wi-Fi is on."
+        else
+            echo "Built-in Wi-Fi will be back after a restart (it was switched off at start-up)."
+        fi
+        ;;
+    status) if blocked || { kept && [ -z "$(for d in $(wifi_devs); do wifi_usb "$d" || echo "$d"; done)" ]; }; then
+                kept && echo "off kept" || echo "off"; else kept && echo "on kept" || echo on; fi ;;
+    *) echo "usage: rpi400-helper wifi-builtin off [keep] | on | status"; exit 2 ;;
+    esac
+    ;;
 gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     case "${2:-status}" in
     on)
@@ -1590,7 +1630,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac
