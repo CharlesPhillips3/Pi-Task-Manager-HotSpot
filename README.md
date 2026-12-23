@@ -4,7 +4,7 @@ A Windows-style Task Manager for the Raspberry Pi, with extras for taking a Pi o
 
 ![RPi500+ Task Manager, Tools tab](screenshots/rpi500-tools.png)
 
-## What's new (December 2026, version 2026.12.23.4)
+## What's new (December 2026, version 2026.12.23.5)
 
 - **Time tab** (F7): time zone, internet time or setting it by hand, your own time servers, the Pi 5's real-time clock, and the **taskbar clock's layout** (12/24-hour, seconds, date, hover text) with a live preview. The date and time also fix themselves every 15 minutes.
 - **Apps tab** (F8): one-click install and update for your apps (PiSnip, Tessera Office, Pi Backup Manager and more) and everyday apps (VLC, GIMP, LibreOffice…), plus three little games: Snake, Road Hopper and Para Defense.

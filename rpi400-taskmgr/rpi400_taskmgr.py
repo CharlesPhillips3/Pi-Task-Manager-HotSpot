@@ -3362,6 +3362,7 @@ class App(tk.Tk):
             builder(f)
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
         self._bind_keys()
+        self._bind_wheel()
 
         self.after(300, self.tick)
         self.after(2500, self._check_unfinished_test)
@@ -4194,6 +4195,49 @@ class App(tk.Tk):
         self.bind_all("<Shift-Delete>", lambda e: self._on_tab_idx() == 1 and self._not_typing(e) and self._kill(True))
         self.bind_all("<Escape>", lambda e: self.tree.focus_set() if e.widget is self.filter_entry else None)
 
+    # ---------- mouse wheel: one handler for the whole app
+    WHEEL_ROWS = 3   # rows (or lines) per click of the wheel
+
+    def _bind_wheel(self):
+        """Scroll whatever is under the pointer: lists, text, logs and scrolling pages like the Apps tab.
+        Tk's own handling moves lists only a row at a time and ignores pages built from a canvas."""
+        for cls in ("Treeview", "Text", "Listbox"):
+            for ev in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+                self.bind_class(cls, ev, self._wheel)   # replaces Tk's slow one-row scrolling
+        for ev in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            self.bind_all(ev, self._wheel, add="+")
+
+    def _wheel(self, e):
+        if getattr(e, "num", None) == 4:
+            step = -1
+        elif getattr(e, "num", None) == 5:
+            step = 1
+        else:
+            d = getattr(e, "delta", 0) or 0
+            if not d:
+                return None
+            step = -max(1, abs(d) // 120) if d > 0 else max(1, abs(d) // 120)
+        try:
+            w = self.winfo_containing(e.x_root, e.y_root) or e.widget
+        except (KeyError, tk.TclError):
+            w = e.widget
+        for _ in range(40):   # walk up from the widget under the pointer to the thing that scrolls
+            if w is None:
+                break
+            if isinstance(w, (ttk.Combobox, ttk.Scale, tk.Scale, ttk.Spinbox)):
+                return None   # leave these to themselves
+            if isinstance(w, (ttk.Treeview, tk.Text, tk.Listbox)):
+                w.yview_scroll(step * self.WHEEL_ROWS, "units")
+                return "break"
+            if isinstance(w, tk.Canvas) and str(w.cget("yscrollcommand")):
+                w.yview_scroll(step * 2, "units")
+                return "break"
+            try:
+                w = w.master
+            except AttributeError:
+                break
+        return None
+
     def _not_typing(self, e):
         """True when the key was pressed in the main window and not while typing in a text box."""
         try:
@@ -4521,13 +4565,9 @@ class App(tk.Tk):
         win = cv.create_window(0, 0, window=inner, anchor="nw")
         inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
         cv.bind("<Configure>", lambda e: cv.itemconfig(win, width=e.width))
-        cv.configure(yscrollcommand=sb.set)
+        cv.configure(yscrollcommand=sb.set, yscrollincrement=24)   # the app's wheel handler scrolls it
         cv.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        for w in (cv, inner):
-            w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
-            w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
-            w.bind("<MouseWheel>", lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         self._apps_canvas = cv
         self.app_cards = {}
 
@@ -4556,9 +4596,6 @@ class App(tk.Tk):
                      anchor="w").pack(fill="x", padx=10, pady=(2, 4))
             row = tk.Frame(p, bg=C["panel"])
             row.pack(fill="x", padx=10, pady=(0, 8))
-            for w in (p, top, row):
-                w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
-                w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
             return st, row
 
         g = section("Your apps", "From your GitHub. Install downloads the app into the Apps folder in your home "
