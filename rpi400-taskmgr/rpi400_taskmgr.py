@@ -2979,7 +2979,7 @@ class GameWindow(tk.Toplevel):
                  font=FONT_S).pack(fill="x", padx=10, pady=(2, 8))
         self.keys = set()
         self.bind("<KeyPress>", self._down)
-        self.bind("<KeyRelease>", lambda e: self.keys.discard(e.keysym))
+        self.bind("<KeyRelease>", lambda e: self.keys.discard(WASD.get(e.keysym, e.keysym)))
         self.bind("<Escape>", lambda e: self.destroy())
         self.best = 0
         self._job = None
@@ -2987,7 +2987,7 @@ class GameWindow(tk.Toplevel):
         self.after(100, lambda: self.winfo_exists() and self.focus_force())
 
     def _down(self, e):
-        k = e.keysym
+        k = WASD.get(e.keysym, e.keysym)   # W A S D work like the arrow keys
         if k in ("p", "P"):
             self.paused = not self.paused
             return
@@ -3032,7 +3032,7 @@ class GameWindow(tk.Toplevel):
 
 class SnakeGame(GameWindow):
     """Snake: eat the apples, grow longer, don't hit the walls or yourself."""
-    TITLE, HELP, CELL = "Snake", "Arrow keys steer", 20
+    TITLE, HELP, CELL = "Snake", "Arrow keys or W A S D steer", 20
     W, H = 600, 440
 
     def reset(self):
@@ -3094,7 +3094,7 @@ class SnakeGame(GameWindow):
 
 class HopperGame(GameWindow):
     """Road Hopper: get the frog across the road and the river to a free spot at the top."""
-    TITLE, HELP, TICK = "Road Hopper", "Arrow keys hop", 50
+    TITLE, HELP, TICK = "Road Hopper", "Arrow keys or W A S D hop", 50
     W, H, S = 600, 480, 40   # 12 rows of 40 px
 
     def reset(self):
@@ -3210,7 +3210,7 @@ class HopperGame(GameWindow):
 
 class ParaGame(GameWindow):
     """Para Defense: turn the gun and shoot helicopters and paratroopers before four of them land."""
-    TITLE, HELP, TICK = "Para Defense", "← → turn the gun · Space fires", 33
+    TITLE, HELP, TICK = "Para Defense", "← → / A D turn the gun · Space or W fires", 33
     W, H = 640, 440
 
     def reset(self):
@@ -3229,7 +3229,7 @@ class ParaGame(GameWindow):
         if "Right" in self.keys:
             self.angle = max(10, self.angle - 3)
         self.cool = max(0, self.cool - 1)
-        if "space" in self.keys and not self.cool:
+        if ("space" in self.keys or "Up" in self.keys) and not self.cool:
             a = math.radians(self.angle)
             self.bullets.append([self.W / 2 + math.cos(a) * 34, self.H - 40 - math.sin(a) * 34,
                                  math.cos(a) * 9, -math.sin(a) * 9])
@@ -3299,9 +3299,767 @@ class ParaGame(GameWindow):
             cv.create_oval(b[0] - 2, b[1] - 2, b[0] + 2, b[1] + 2, fill="#f1c40f", width=0)
 
 
+WASD = {"w": "Up", "a": "Left", "s": "Down", "d": "Right", "W": "Up", "A": "Left", "S": "Down", "D": "Right"}
+
+
+class BlockDrop(GameWindow):
+    """Block Drop: falling blocks. Fill a whole row to clear it."""
+    TITLE, HELP, TICK, CELL = "Block Drop", "← → / A D move · ↑ / W turn · ↓ / S drop faster · Space drop", 40, 22
+    COLS, ROWS = 10, 20
+    W, H = 10 * 22 + 150, 20 * 22
+    SHAPES = (((0, 1), (1, 1), (2, 1), (3, 1)), ((0, 0), (1, 0), (0, 1), (1, 1)), ((1, 0), (0, 1), (1, 1), (2, 1)),
+              ((0, 0), (0, 1), (1, 1), (2, 1)), ((2, 0), (0, 1), (1, 1), (2, 1)), ((1, 0), (2, 0), (0, 1), (1, 1)),
+              ((0, 0), (1, 0), (1, 1), (2, 1)))
+    COLORS = ("#4dd0e1", "#ffd54f", "#ba68c8", "#64b5f6", "#ffb74d", "#81c784", "#e57373")
+
+    def reset(self):
+        import random
+        self.rnd = random
+        self.grid = [[None] * self.COLS for _ in range(self.ROWS)]
+        self.lines, self.level, self.t = 0, 1, 0
+        self.next = random.randrange(7)
+        self._spawn()
+
+    def _spawn(self):
+        self.kind, self.next = self.next, self.rnd.randrange(7)
+        self.cells = [list(c) for c in self.SHAPES[self.kind]]
+        self.px, self.py = 3, 0
+        if not self._fits(self.cells, self.px, self.py):
+            self.over = True
+
+    def _fits(self, cells, px, py):
+        for x, y in cells:
+            gx, gy = px + x, py + y
+            if gx < 0 or gx >= self.COLS or gy >= self.ROWS or (gy >= 0 and self.grid[gy][gx]):
+                return False
+        return True
+
+    def _turn(self):
+        if self.kind == 1:
+            return
+        new = [[2 - y, x] for x, y in self.cells] if self.kind != 0 else [[3 - y, x] for x, y in self.cells]
+        for dx in (0, -1, 1, -2, 2):
+            if self._fits(new, self.px + dx, self.py):
+                self.cells, self.px = new, self.px + dx
+                return
+
+    def _land(self):
+        for x, y in self.cells:
+            if self.py + y >= 0:
+                self.grid[self.py + y][self.px + x] = self.COLORS[self.kind]
+        full = [r for r in range(self.ROWS) if all(self.grid[r])]
+        for r in full:
+            del self.grid[r]
+            self.grid.insert(0, [None] * self.COLS)
+        if full:
+            self.score += (0, 100, 300, 500, 800)[len(full)] * self.level
+            self.lines += len(full)
+            self.level = 1 + self.lines // 10
+        self._spawn()
+
+    def key(self, k):
+        if self.over or self.paused:
+            return
+        if k == "Left" and self._fits(self.cells, self.px - 1, self.py):
+            self.px -= 1
+        elif k == "Right" and self._fits(self.cells, self.px + 1, self.py):
+            self.px += 1
+        elif k == "Up":
+            self._turn()
+        elif k == "Down" and self._fits(self.cells, self.px, self.py + 1):
+            self.py += 1
+            self.score += 1
+        elif k == "space":
+            while self._fits(self.cells, self.px, self.py + 1):
+                self.py += 1
+                self.score += 2
+            self._land()
+
+    def extra(self):
+        return f"    Lines {self.lines}    Level {self.level}"
+
+    def step(self):
+        self.t += 1
+        if self.t % max(2, 16 - self.level) == 0:
+            if self._fits(self.cells, self.px, self.py + 1):
+                self.py += 1
+            else:
+                self._land()
+
+    def draw(self):
+        cv, c = self.cv, self.CELL
+        cv.create_rectangle(0, 0, self.COLS * c, self.ROWS * c, fill="#111827", width=0)
+        for y, row in enumerate(self.grid):
+            for x, col in enumerate(row):
+                if col:
+                    cv.create_rectangle(x * c + 1, y * c + 1, x * c + c - 1, y * c + c - 1, fill=col, width=0)
+        gy = self.py
+        while self._fits(self.cells, self.px, gy + 1):
+            gy += 1
+        for x, y in self.cells:   # where it will land
+            cv.create_rectangle((self.px + x) * c + 2, (gy + y) * c + 2, (self.px + x) * c + c - 2, (gy + y) * c + c - 2,
+                                outline="#555", width=1)
+        for x, y in self.cells:
+            cv.create_rectangle((self.px + x) * c + 1, (self.py + y) * c + 1, (self.px + x) * c + c - 1,
+                                (self.py + y) * c + c - 1, fill=self.COLORS[self.kind], width=0)
+        ox = self.COLS * c + 20
+        cv.create_text(ox, 20, text="Next", fill="#ffffff", anchor="w", font=FONT_B)
+        for x, y in self.SHAPES[self.next]:
+            cv.create_rectangle(ox + x * 18, 40 + y * 18, ox + x * 18 + 16, 40 + y * 18 + 16, fill=self.COLORS[self.next], width=0)
+
+
+class BricksGame(GameWindow):
+    """Bricks: keep the ball bouncing with the paddle and break every brick."""
+    TITLE, HELP, TICK = "Bricks", "← → / A D move the paddle · Space launches the ball", 16
+    W, H = 600, 460
+
+    def reset(self):
+        self.lives, self.level = 3, 1
+        self._wall()
+        self._serve()
+
+    def _wall(self):
+        cols = ("#e74c3c", "#e67e22", "#f1c40f", "#2ecc71", "#3498db", "#9b59b6")
+        self.bricks = [[20 + c * 56, 50 + r * 22, cols[r]] for r in range(6) for c in range(10)]
+
+    def _serve(self):
+        self.pw, self.px = 90, self.W / 2 - 45
+        self.bx, self.by, self.vx, self.vy, self.stuck = self.W / 2, self.H - 46, 0.0, 0.0, True
+
+    def key(self, k):
+        if k == "space" and self.stuck and not self.over:
+            sp = 4.2 + self.level * 0.4
+            self.vx, self.vy, self.stuck = sp * 0.6, -sp, False
+
+    def extra(self):
+        return f"    Lives {self.lives}    Level {self.level}"
+
+    def step(self):
+        move = 8
+        if "Left" in self.keys:
+            self.px = max(0, self.px - move)
+        if "Right" in self.keys:
+            self.px = min(self.W - self.pw, self.px + move)
+        if self.stuck:
+            self.bx, self.by = self.px + self.pw / 2, self.H - 46
+            return
+        self.bx += self.vx
+        self.by += self.vy
+        if self.bx < 6 or self.bx > self.W - 6:
+            self.vx = -self.vx
+            self.bx = min(max(self.bx, 6), self.W - 6)
+        if self.by < 6:
+            self.vy = abs(self.vy)
+        py = self.H - 36
+        if self.vy > 0 and py - 6 <= self.by <= py + 4 and self.px - 6 <= self.bx <= self.px + self.pw + 6:
+            hit = (self.bx - (self.px + self.pw / 2)) / (self.pw / 2)   # where it hit the paddle steers it
+            sp = (self.vx ** 2 + self.vy ** 2) ** 0.5
+            self.vx = sp * max(-0.85, min(0.85, hit))
+            self.vy = -(sp ** 2 - self.vx ** 2) ** 0.5
+        for b in self.bricks:
+            if b[0] - 6 <= self.bx <= b[0] + 54 + 6 and b[1] - 6 <= self.by <= b[1] + 18 + 6:
+                self.bricks.remove(b)
+                self.score += 10 * self.level
+                if b[0] < self.bx < b[0] + 54:
+                    self.vy = -self.vy
+                else:
+                    self.vx = -self.vx
+                break
+        if not self.bricks:
+            self.level += 1
+            self._wall()
+            self._serve()
+        if self.by > self.H + 10:
+            self.lives -= 1
+            if self.lives <= 0:
+                self.over = True
+            else:
+                self._serve()
+
+    def draw(self):
+        cv = self.cv
+        for x, y, col in self.bricks:
+            cv.create_rectangle(x, y, x + 54, y + 18, fill=col, width=0)
+        cv.create_rectangle(self.px, self.H - 36, self.px + self.pw, self.H - 26, fill="#ecf0f1", width=0)
+        cv.create_oval(self.bx - 6, self.by - 6, self.bx + 6, self.by + 6, fill="#ffffff", width=0)
+        if self.stuck and not self.over:
+            cv.create_text(self.W / 2, self.H / 2, text="Space to launch", fill="#bbbbbb", font=FONT_B)
+
+
+class BanditGame(GameWindow):
+    """Lucky Bandit: a one-armed bandit slot machine played with pretend coins (no real money)."""
+    TITLE, HELP, TICK = "Lucky Bandit", "Space spins · ↑ ↓ / W S change the bet", 40
+    W, H = 520, 380
+    SYMS = (("🍒", 5), ("🍋", 10), ("🔔", 15), ("⭐", 25), ("💎", 50), ("7", 100))   # three in a row pays bet × this
+    WEIGHTS = (30, 25, 18, 12, 8, 4)
+
+    def reset(self):
+        import random
+        self.rnd = random
+        self.coins, self.bet, self.spin, self.msg = 100, 1, 0, "Press Space to spin"
+        self.reels = [0, 1, 2]
+        self.score = self.coins
+
+    def _pick(self):
+        return self.rnd.choices(range(len(self.SYMS)), weights=self.WEIGHTS)[0]
+
+    def key(self, k):
+        if self.over:
+            return
+        if k == "Up" and not self.spin:
+            self.bet = min(10, self.bet + 1, max(1, self.coins))
+        elif k == "Down" and not self.spin:
+            self.bet = max(1, self.bet - 1)
+        elif k == "space" and not self.spin:
+            if self.coins < self.bet:
+                self.bet = max(1, self.coins)
+            if self.coins <= 0:
+                return
+            self.coins -= self.bet
+            self.spin, self.final = 24, [self._pick() for _ in range(3)]
+            self.msg = "…"
+
+    def extra(self):
+        return f"    Coins {self.coins}    Bet {self.bet}"
+
+    def step(self):
+        if not self.spin:
+            return
+        self.spin -= 1
+        for i in range(3):   # reels stop one after the other
+            if self.spin > (2 - i) * 6:
+                self.reels[i] = self.rnd.randrange(len(self.SYMS))
+            else:
+                self.reels[i] = self.final[i]
+        if self.spin == 0:
+            a, b, c = self.reels
+            if a == b == c:
+                win = self.bet * self.SYMS[a][1]
+                self.msg = f"JACKPOT! Three {self.SYMS[a][0]}  +{win}"
+            elif a == b or b == c or a == c:
+                win = self.bet * 2
+                self.msg = f"A pair: +{win}"
+            elif self.SYMS[a][0] == "🍒" or self.SYMS[b][0] == "🍒" or self.SYMS[c][0] == "🍒":
+                win = self.bet
+                self.msg = f"A cherry gives your coin back: +{win}"
+            else:
+                win = 0
+                self.msg = "No luck, try again"
+            self.coins += win
+            self.score = max(self.score, self.coins)
+            if self.coins <= 0:
+                self.over = True
+
+    def draw(self):
+        cv, W = self.cv, self.W
+        cv.create_rectangle(60, 60, W - 60, 230, fill="#2c3e50", outline="#f1c40f", width=4)
+        for i, r in enumerate(self.reels):
+            x = 60 + 20 + i * ((W - 160) / 3) + 10
+            cv.create_rectangle(x, 80, x + (W - 160) / 3 - 20, 210, fill="#fdfefe", width=0)
+            sym = self.SYMS[r][0]
+            cv.create_text(x + ((W - 160) / 3 - 20) / 2, 145, text=sym, font=(FAM, 44, "bold"),
+                           fill="#c0392b" if sym == "7" else "#2c3e50")
+        cv.create_text(W / 2, 260, text=self.msg, fill="#f1c40f", font=(FAM, 14, "bold"))
+        pays = "   ".join(f"{s}{s}{s} ×{m}" for s, m in self.SYMS)
+        cv.create_text(W / 2, 300, text=pays, fill="#bbbbbb", font=FONT_S)
+        cv.create_text(W / 2, 322, text="Any pair ×2 · one 🍒 gives the bet back · pretend coins only", fill="#888888",
+                       font=FONT_S)
+
+
+class BoardGame(GameWindow):
+    """Base for checkers and chess: 8×8 board, mouse or keyboard (arrows / WASD move, Space or Enter picks)."""
+    SQ = 56
+    W = H = 8 * 56
+    TICK = 80
+
+    def __init__(self, app):
+        self.cur, self.sel, self.thinking, self.msg = [4, 5], None, False, ""
+        super().__init__(app)
+        self.cv.bind("<Button-1>", self._click)
+        self.bind("<space>", lambda e: self._pick(*self.cur))
+        self.bind("<KP_Enter>", lambda e: self._pick(*self.cur))
+
+    def key(self, k):
+        d = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}.get(k)
+        if d:
+            self.cur = [min(7, max(0, self.cur[0] + d[0])), min(7, max(0, self.cur[1] + d[1]))]
+
+    def _click(self, e):
+        c, r = int(e.x // self.SQ), int(e.y // self.SQ)
+        if 0 <= c < 8 and 0 <= r < 8:
+            self.cur = [c, r]
+            self._pick(c, r)
+
+    def step(self):
+        pass
+
+    def extra(self):
+        return f"    {self.msg}"
+
+    def computer_soon(self):
+        self.thinking = True
+        self.msg = "Computer is thinking…"
+        self.after(250, self._computer)
+
+    def _computer(self):
+        if not self.winfo_exists():
+            return
+        self.computer_move()
+        self.thinking = False
+
+    def draw_board(self, light="#eed9b5", dark="#a97a50"):
+        cv, S = self.cv, self.SQ
+        for r in range(8):
+            for c in range(8):
+                cv.create_rectangle(c * S, r * S, c * S + S, r * S + S, fill=light if (r + c) % 2 == 0 else dark, width=0)
+
+    def draw_marks(self, targets):
+        cv, S = self.cv, self.SQ
+        for c, r in targets:
+            cv.create_oval(c * S + S / 2 - 8, r * S + S / 2 - 8, c * S + S / 2 + 8, r * S + S / 2 + 8, fill="#4caf50", width=0)
+        if self.sel:
+            c, r = self.sel
+            cv.create_rectangle(c * S + 2, r * S + 2, c * S + S - 2, r * S + S - 2, outline="#ffeb3b", width=3)
+        c, r = self.cur
+        cv.create_rectangle(c * S + 1, r * S + 1, c * S + S - 1, r * S + S - 1, outline="#29b6f6", width=2, dash=(4, 2))
+
+
+class CheckersGame(BoardGame):
+    """Checkers against the computer. You're red and move first; jumps are compulsory."""
+    TITLE, HELP = "Checkers", "Click a piece, then where it goes (or arrows / WASD and Space)"
+
+    def reset(self):
+        # board[r][c]: None, 'r', 'R' (red king, you), 'b', 'B' (black, computer)
+        self.b = [[None] * 8 for _ in range(8)]
+        for r in range(8):
+            for c in range(8):
+                if (r + c) % 2 == 1:
+                    self.b[r][c] = "b" if r < 3 else ("r" if r > 4 else None)
+        self.sel, self.chain, self.turn, self.msg = None, None, "r", "Your move (red)"
+
+    @staticmethod
+    def _dirs(p):
+        if p in ("R", "B"):
+            return ((-1, -1), (-1, 1), (1, -1), (1, 1))
+        return ((-1, -1), (-1, 1)) if p == "r" else ((1, -1), (1, 1))
+
+    def moves(self, b, side, only_from=None):
+        """[(from(r,c), to(r,c), captured(r,c) or None)], jumps only if any jump exists."""
+        jumps, steps = [], []
+        for r in range(8):
+            for c in range(8):
+                p = b[r][c]
+                if not p or p.lower() != side or (only_from and (r, c) != only_from):
+                    continue
+                for dr, dc in self._dirs(p):
+                    r1, c1, r2, c2 = r + dr, c + dc, r + 2 * dr, c + 2 * dc
+                    if 0 <= r1 < 8 and 0 <= c1 < 8 and b[r1][c1] is None:
+                        steps.append(((r, c), (r1, c1), None))
+                    if (0 <= r2 < 8 and 0 <= c2 < 8 and b[r1][c1] and b[r1][c1].lower() != side
+                            and b[r2][c2] is None):
+                        jumps.append(((r, c), (r2, c2), (r1, c1)))
+        return jumps if jumps else ([] if only_from else steps)
+
+    def apply(self, b, mv):
+        b = [row[:] for row in b]
+        (r, c), (r2, c2), cap = mv
+        p = b[r][c]
+        b[r][c], b[r2][c2] = None, p
+        if cap:
+            b[cap[0]][cap[1]] = None
+        crowned = (p == "r" and r2 == 0) or (p == "b" and r2 == 7)
+        if crowned:
+            b[r2][c2] = p.upper()
+        return b, crowned
+
+    def _pick(self, c, r):
+        if self.over or self.turn != "r" or self.thinking:
+            return
+        legal = self.moves(self.b, "r", self.chain)
+        if self.sel:
+            mv = next((m for m in legal if m[0] == (self.sel[1], self.sel[0]) and m[1] == (r, c)), None)
+            if mv:
+                self.b, crowned = self.apply(self.b, mv)
+                if mv[2] and not crowned and self.moves(self.b, "r", (r, c)) and self.moves(self.b, "r", (r, c))[0][2]:
+                    self.chain, self.sel, self.msg = (r, c), (c, r), "Keep jumping!"
+                    return
+                self.chain, self.sel = None, None
+                self.score += 1
+                self._after_move("b")
+                return
+        if any(m[0] == (r, c) for m in legal):
+            self.sel = (c, r)
+
+    def _after_move(self, nxt):
+        if not self.moves(self.b, nxt):
+            self.over = True
+            self.msg = "You win! 🎉" if nxt == "b" else "The computer wins"
+            if nxt == "b":
+                self.score += 100
+            return
+        self.turn = nxt
+        if nxt == "b":
+            self.computer_soon()
+        else:
+            self.msg = "Your move (red)"
+
+    def _value(self, b):
+        v = 0
+        for r in range(8):
+            for c in range(8):
+                p = b[r][c]
+                if p:
+                    w = 3 if p.isupper() else 1 + (r / 14 if p == "b" else (7 - r) / 14)
+                    v += w if p.lower() == "b" else -w
+        return v
+
+    def _seqs(self, b, side):
+        """Whole turns (with multi-jumps) as (resulting board, first move)."""
+        out = []
+        for mv in self.moves(b, side):
+            nb, crowned = self.apply(b, mv)
+            if mv[2] and not crowned:
+                more = self.moves(nb, side, mv[1])
+                if more and more[0][2]:
+                    stack = [(nb, mv[1])]
+                    while stack:
+                        bb, pos = stack.pop()
+                        nxt = self.moves(bb, side, pos)
+                        if not nxt or not nxt[0][2]:
+                            out.append((bb, mv))
+                            continue
+                        for m2 in nxt:
+                            b2, cr2 = self.apply(bb, m2)
+                            if cr2:
+                                out.append((b2, mv))
+                            else:
+                                stack.append((b2, m2[1]))
+                    continue
+            out.append((nb, mv))
+        return out
+
+    def _search(self, b, depth, side, alpha, beta):
+        """Best value for black (the computer) looking `depth` turns ahead, with alpha-beta pruning."""
+        seqs = self._seqs(b, side)
+        if not seqs:
+            return -100 if side == "b" else 100   # no move = that side loses
+        if depth == 0:
+            return self._value(b)
+        for nb, _ in seqs:
+            v = self._search(nb, depth - 1, "r" if side == "b" else "b", alpha, beta)
+            if side == "b":
+                alpha = max(alpha, v)
+            else:
+                beta = min(beta, v)
+            if alpha >= beta:
+                break
+        return alpha if side == "b" else beta
+
+    def computer_move(self):
+        import random
+        seqs = self._seqs(self.b, "b")
+        if not seqs:
+            return self._after_move("b")
+        random.shuffle(seqs)
+        best_v, best = None, None
+        for nb, mv in seqs:
+            v = self._search(nb, 3, "r", -1e9, 1e9)
+            if best_v is None or v > best_v:
+                best_v, best = v, nb
+        self.b = best
+        self._after_move("r")
+
+    def draw(self):
+        self.draw_board("#f0d9b5", "#3e6b48")
+        cv, S = self.cv, self.SQ
+        for r in range(8):
+            for c in range(8):
+                p = self.b[r][c]
+                if p:
+                    col = "#d84343" if p.lower() == "r" else "#222222"
+                    cv.create_oval(c * S + 6, r * S + 6, c * S + S - 6, r * S + S - 6, fill=col, outline="#eeeeee", width=2)
+                    if p.isupper():
+                        cv.create_text(c * S + S / 2, r * S + S / 2, text="♛", fill="#ffd54f", font=(FAM, 18, "bold"))
+        targets = []
+        if self.sel and self.turn == "r":
+            targets = [(m[1][1], m[1][0]) for m in self.moves(self.b, "r", self.chain)
+                       if m[0] == (self.sel[1], self.sel[0])]
+        self.draw_marks(targets)
+
+
+class ChessGame(BoardGame):
+    """Chess against the computer. You're white. Pawns reaching the end become queens."""
+    TITLE, HELP = "Chess", "Click a piece, then where it goes (or arrows / WASD and Space)"
+    GLYPH = {"K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
+             "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
+    VAL = {"P": 100, "N": 320, "B": 330, "R": 500, "Q": 900, "K": 0}
+
+    def reset(self):
+        rows = ["rnbqkbnr", "pppppppp", "........", "........", "........", "........", "PPPPPPPP", "RNBQKBNR"]
+        self.b = [[None if ch == "." else ch for ch in row] for row in rows]
+        self.castle, self.ep, self.turn = {"K": True, "Q": True, "k": True, "q": True}, None, "w"
+        self.sel, self.msg, self.last = None, "Your move (white)", None
+
+    # --- rules
+    @staticmethod
+    def side_of(p):
+        return None if p is None else ("w" if p.isupper() else "b")
+
+    def attacked(self, b, r, c, by):
+        """Is square (r, c) attacked by side `by`?"""
+        pd = 1 if by == "w" else -1   # white pawns attack upwards (from r+1)
+        for dc in (-1, 1):
+            rr, cc = r + pd, c + dc
+            if 0 <= rr < 8 and 0 <= cc < 8 and b[rr][cc] == ("P" if by == "w" else "p"):
+                return True
+        for dr, dc in ((1, 2), (2, 1), (-1, 2), (-2, 1), (1, -2), (2, -1), (-1, -2), (-2, -1)):
+            rr, cc = r + dr, c + dc
+            if 0 <= rr < 8 and 0 <= cc < 8 and b[rr][cc] == ("N" if by == "w" else "n"):
+                return True
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                rr, cc = r + dr, c + dc
+                if (dr or dc) and 0 <= rr < 8 and 0 <= cc < 8 and b[rr][cc] == ("K" if by == "w" else "k"):
+                    return True
+        for dirs, kinds in ((((1, 0), (-1, 0), (0, 1), (0, -1)), "RQ"), (((1, 1), (1, -1), (-1, 1), (-1, -1)), "BQ")):
+            for dr, dc in dirs:
+                rr, cc = r + dr, c + dc
+                while 0 <= rr < 8 and 0 <= cc < 8:
+                    p = b[rr][cc]
+                    if p:
+                        if self.side_of(p) == by and p.upper() in kinds:
+                            return True
+                        break
+                    rr, cc = rr + dr, cc + dc
+        return False
+
+    def pseudo(self, b, side, castle, ep):
+        out = []
+        for r in range(8):
+            for c in range(8):
+                p = b[r][c]
+                if not p or self.side_of(p) != side:
+                    continue
+                k = p.upper()
+                if k == "P":
+                    d, start, last = (-1, 6, 0) if side == "w" else (1, 1, 7)
+                    if 0 <= r + d < 8 and b[r + d][c] is None:
+                        out.append((r, c, r + d, c, "Q" if r + d == last else None))
+                        if r == start and b[r + 2 * d][c] is None:
+                            out.append((r, c, r + 2 * d, c, None))
+                    for dc in (-1, 1):
+                        cc = c + dc
+                        if 0 <= cc < 8 and 0 <= r + d < 8:
+                            t = b[r + d][cc]
+                            if (t and self.side_of(t) != side) or ep == (r + d, cc):
+                                out.append((r, c, r + d, cc, "Q" if r + d == last else None))
+                elif k in "NK":
+                    steps = ((1, 2), (2, 1), (-1, 2), (-2, 1), (1, -2), (2, -1), (-1, -2), (-2, -1)) if k == "N" else \
+                        ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+                    for dr, dc in steps:
+                        rr, cc = r + dr, c + dc
+                        if 0 <= rr < 8 and 0 <= cc < 8 and self.side_of(b[rr][cc]) != side:
+                            out.append((r, c, rr, cc, None))
+                    if k == "K":
+                        home = 7 if side == "w" else 0
+                        opp = "b" if side == "w" else "w"
+                        ks, qs = ("K", "Q") if side == "w" else ("k", "q")
+                        if (r, c) == (home, 4) and not self.attacked(b, home, 4, opp):
+                            if castle[ks] and b[home][5] is None and b[home][6] is None and \
+                                    not self.attacked(b, home, 5, opp) and b[home][7] == ("R" if side == "w" else "r"):
+                                out.append((r, c, home, 6, "castle"))
+                            if castle[qs] and b[home][3] is None and b[home][2] is None and b[home][1] is None and \
+                                    not self.attacked(b, home, 3, opp) and b[home][0] == ("R" if side == "w" else "r"):
+                                out.append((r, c, home, 2, "castle"))
+                else:
+                    dirs = {"R": ((1, 0), (-1, 0), (0, 1), (0, -1)), "B": ((1, 1), (1, -1), (-1, 1), (-1, -1)),
+                            "Q": ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))}[k]
+                    for dr, dc in dirs:
+                        rr, cc = r + dr, c + dc
+                        while 0 <= rr < 8 and 0 <= cc < 8:
+                            t = b[rr][cc]
+                            if t and self.side_of(t) == side:
+                                break
+                            out.append((r, c, rr, cc, None))
+                            if t:
+                                break
+                            rr, cc = rr + dr, cc + dc
+        return out
+
+    def play(self, b, castle, ep, mv):
+        """Board, castling rights and en-passant square after a move."""
+        r, c, r2, c2, extra = mv
+        b = [row[:] for row in b]
+        castle = dict(castle)
+        p = b[r][c]
+        if p.upper() == "P" and (r2, c2) == ep and b[r2][c2] is None:
+            b[r][c2] = None   # en passant
+        b[r2][c2], b[r][c] = p, None
+        if extra == "castle":
+            if c2 == 6:
+                b[r][5], b[r][7] = b[r][7], None
+            else:
+                b[r][3], b[r][0] = b[r][0], None
+        elif extra == "Q":
+            b[r2][c2] = "Q" if p.isupper() else "q"
+        if p == "K":
+            castle["K"] = castle["Q"] = False
+        if p == "k":
+            castle["k"] = castle["q"] = False
+        for (rr, cc), key in (((7, 7), "K"), ((7, 0), "Q"), ((0, 7), "k"), ((0, 0), "q")):
+            if (r, c) == (rr, cc) or (r2, c2) == (rr, cc):
+                castle[key] = False
+        ep = ((r + r2) // 2, c) if p.upper() == "P" and abs(r2 - r) == 2 else None
+        return b, castle, ep
+
+    def king_at(self, b, side):
+        k = "K" if side == "w" else "k"
+        for r in range(8):
+            for c in range(8):
+                if b[r][c] == k:
+                    return r, c
+        return None
+
+    def legal(self, b, side, castle, ep):
+        out = []
+        opp = "b" if side == "w" else "w"
+        for mv in self.pseudo(b, side, castle, ep):
+            nb, _, _ = self.play(b, castle, ep, mv)
+            kp = self.king_at(nb, side)
+            if kp and not self.attacked(nb, kp[0], kp[1], opp):
+                out.append(mv)
+        return out
+
+    # --- computer
+    PST_P = (0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10,
+             5, 5, 10, 25, 25, 10, 5, 5, 0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5,
+             5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0)
+    PST_N = (-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0, 0, 0, 0, -20, -40, -30, 0, 10, 15, 15, 10, 0, -30,
+             -30, 5, 15, 20, 20, 15, 5, -30, -30, 0, 15, 20, 20, 15, 0, -30, -30, 5, 10, 15, 15, 10, 5, -30,
+             -40, -20, 0, 5, 5, 0, -20, -40, -50, -40, -30, -30, -30, -30, -40, -50)
+
+    def evaluate(self, b):
+        """Positive is good for black (the computer)."""
+        v = 0
+        for r in range(8):
+            for c in range(8):
+                p = b[r][c]
+                if not p:
+                    continue
+                k = p.upper()
+                s = self.VAL[k]
+                idx = r * 8 + c if p.isupper() else (7 - r) * 8 + c
+                if k == "P":
+                    s += self.PST_P[idx]
+                elif k in "NB":
+                    s += self.PST_N[idx] // (2 if k == "B" else 1)
+                v += -s if p.isupper() else s
+        return v
+
+    def search(self, b, castle, ep, side, depth, alpha, beta):
+        moves = self.legal(b, side, castle, ep)
+        if not moves:
+            kp = self.king_at(b, side)
+            mated = kp and self.attacked(b, kp[0], kp[1], "b" if side == "w" else "w")
+            return (-100000 if side == "b" else 100000) if mated else 0
+        if depth == 0:
+            return self.evaluate(b)
+        moves.sort(key=lambda m: -(self.VAL.get((b[m[2]][m[3]] or "K").upper(), 0)))   # captures first
+        nxt = "w" if side == "b" else "b"
+        for mv in moves:
+            nb, nc, ne = self.play(b, castle, ep, mv)
+            v = self.search(nb, nc, ne, nxt, depth - 1, alpha, beta)
+            if side == "b":
+                alpha = max(alpha, v)
+            else:
+                beta = min(beta, v)
+            if alpha >= beta:
+                break
+        return alpha if side == "b" else beta
+
+    def computer_move(self):
+        import random
+        moves = self.legal(self.b, "b", self.castle, self.ep)
+        if not moves:
+            return self._finish_turn("b")
+        random.shuffle(moves)
+        best, best_v = None, None
+        for mv in moves:
+            nb, nc, ne = self.play(self.b, self.castle, self.ep, mv)
+            v = self.search(nb, nc, ne, "w", 2, -1e9, 1e9)
+            if best_v is None or v > best_v:
+                best, best_v = mv, v
+        self.b, self.castle, self.ep = self.play(self.b, self.castle, self.ep, best)
+        self.last = best
+        self._finish_turn("w")
+
+    def _finish_turn(self, nxt):
+        self.turn = nxt
+        moves = self.legal(self.b, nxt, self.castle, self.ep)
+        kp = self.king_at(self.b, nxt)
+        check = kp and self.attacked(self.b, kp[0], kp[1], "b" if nxt == "w" else "w")
+        if not moves:
+            self.over = True
+            if check:
+                self.msg = "Checkmate — you win! 🎉" if nxt == "b" else "Checkmate — the computer wins"
+                if nxt == "b":
+                    self.score += 1000
+            else:
+                self.msg = "Stalemate — a draw"
+            return
+        if nxt == "b":
+            self.computer_soon()
+        else:
+            self.msg = "Check! Your move" if check else "Your move (white)"
+
+    def _pick(self, c, r):
+        if self.over or self.turn != "w" or self.thinking:
+            return
+        moves = self.legal(self.b, "w", self.castle, self.ep)
+        if self.sel:
+            sc, sr = self.sel
+            mv = next((m for m in moves if (m[0], m[1], m[2], m[3]) == (sr, sc, r, c)), None)
+            if mv:
+                taken = self.b[r][c]
+                self.b, self.castle, self.ep = self.play(self.b, self.castle, self.ep, mv)
+                self.score += self.VAL.get(taken.upper(), 0) // 10 if taken else 0
+                self.sel, self.last = None, mv
+                self._finish_turn("b")
+                return
+        if self.side_of(self.b[r][c]) == "w" and any(m[0] == r and m[1] == c for m in moves):
+            self.sel = (c, r)
+        else:
+            self.sel = None
+
+    def draw(self):
+        self.draw_board()
+        cv, S = self.cv, self.SQ
+        if self.last:
+            for rr, cc in ((self.last[0], self.last[1]), (self.last[2], self.last[3])):
+                cv.create_rectangle(cc * S, rr * S, cc * S + S, rr * S + S, fill="#cdd26a", width=0, stipple="gray50")
+        for r in range(8):
+            for c in range(8):
+                p = self.b[r][c]
+                if p:   # solid glyphs; white ones get a dark shadow so they show on light squares
+                    x, y, g = c * S + S / 2, r * S + S / 2 + 2, self.GLYPH[p.lower()]
+                    if p.isupper():
+                        cv.create_text(x + 1, y + 1, text=g, font=(FAM, 32), fill="#222222")
+                    cv.create_text(x, y, text=g, font=(FAM, 32), fill="#fafafa" if p.isupper() else "#111111")
+        targets = []
+        if self.sel and self.turn == "w":
+            sc, sr = self.sel
+            targets = [(m[3], m[2]) for m in self.legal(self.b, "w", self.castle, self.ep) if m[0] == sr and m[1] == sc]
+        self.draw_marks(targets)
+
+
 GAMES = (("snake", "🐍", "Snake", "Eat the apples and grow. Don't hit the walls or your tail.", SnakeGame),
          ("hopper", "🐸", "Road Hopper", "Hop the frog across the busy road and the river to the top.", HopperGame),
-         ("para", "🪂", "Para Defense", "Turn the gun and shoot helicopters and paratroopers before 4 land.", ParaGame))
+         ("para", "🪂", "Para Defense", "Turn the gun and shoot helicopters and paratroopers before 4 land.", ParaGame),
+         ("blocks", "🧱", "Block Drop", "Falling blocks: turn and fit them, fill a row to clear it.", BlockDrop),
+         ("bricks", "🏓", "Bricks", "Bounce the ball off your paddle and break the whole wall.", BricksGame),
+         ("checkers", "⛀", "Checkers", "Play the computer. Jumps are compulsory, reach the end to crown a king.", CheckersGame),
+         ("chess", "♞", "Chess", "Play the computer: castling, en passant, checkmate — the full rules.", ChessGame),
+         ("bandit", "🎰", "Lucky Bandit", "One-armed bandit slot machine, with pretend coins (no real money).", BanditGame))
 
 class App(tk.Tk):
     def __init__(self):
