@@ -14,17 +14,30 @@ main() {
     fi
     command -v curl >/dev/null || { apt-get update -qq || true; apt-get install -y curl; }
 
-    # A Pi has no clock battery. If its date is far off, https downloads fail, so check it first
-    # against a web server's clock (plain http on purpose, since https can't work until the date is right).
-    web=$(curl -fsI --max-time 10 http://deb.debian.org/debian/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
-    if web=$(date -d "$web" +%s 2>/dev/null); then
+    # A Pi has no clock battery. If its date is far off, https downloads fail, so check it first against a
+    # web server's clock: plain http (works while the date is wrong), then, on networks that block plain http,
+    # only the Date header over https without checking the certificate (nothing is downloaded that way).
+    local u d
+    web=""
+    for u in http://deb.debian.org/debian/ http://archive.raspberrypi.com/ http://www.google.com/ \
+             http://www.msftconnecttest.com/connecttest.txt http://1.1.1.1/ -k:https://github.com/; do
+        if [ "${u#-k:}" != "$u" ]; then d=$(curl -skI --max-time 6 "${u#-k:}" 2>/dev/null)
+        else d=$(curl -fsI --max-time 6 "$u" 2>/dev/null); fi
+        d=$(printf '%s' "$d" | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+        [ -n "$d" ] && web=$(date -d "$d" +%s 2>/dev/null) && break
+        web=""
+    done
+    if [ -n "$web" ]; then
         now=$(date +%s); diff=$(( web - now )); diff=${diff#-}
-        if [ "$diff" -gt 300 ]; then
+        if [ "$diff" -gt 120 ]; then
             echo "==> The Pi's clock was wrong ($(date '+%b %d, %Y %I:%M %p')). Fixing it."
             date -s "@$web" >/dev/null
             timedatectl set-ntp true >/dev/null 2>&1 || true
             command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1 || true
+            hwclock -w >/dev/null 2>&1 || true
         fi
+    else
+        echo "==> Couldn't check the Pi's clock (no internet?). If the download fails, set the date and try again."
     fi
 
     tmp=$(mktemp -d /tmp/rpi400-get.XXXXXX)

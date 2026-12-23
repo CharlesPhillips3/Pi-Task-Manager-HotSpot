@@ -53,7 +53,14 @@ VERSION = "1.0"
 GITHUB_REPO = "CharlesPhillips3/Pi-Task-Manager-HotSpot"
 GITHUB_PAGE = f"https://github.com/{GITHUB_REPO}/tree/main/rpi500-taskmgr"
 REMOTE_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi500-taskmgr/VERSION"
-INSTALL_CMD = f"curl -fsSL https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi500-taskmgr/get.sh | sudo bash"
+# The first part sets the clock from a web server's Date header (plain http works while the date is wrong;
+# the https one only reads the time and skips the certificate check, for networks that block plain http),
+# so the install works even on a Pi whose date is off. The download itself is still checked normally.
+CLOCK_CMD = (r"""d=$( (curl -sI -m 6 http://deb.debian.org; curl -skI -m 6 https://github.com) | tr -d '\r' """
+             r"""| sed -n 's/^[Dd]ate: //p' | head -1); """
+             r"""[ -n "$d" ] && sudo date -s "$d" >/dev/null""")
+INSTALL_CMD = (f"{CLOCK_CMD}; curl -fsSL https://raw.githubusercontent.com/{GITHUB_REPO}/main/rpi500-taskmgr/get.sh"
+               " | sudo bash")
 HELPER = "/usr/local/bin/rpi500-helper"
 LAUNCHER = "/usr/local/bin/rpi500-taskmgr"
 AP_CON = "RPI500-OPEN"            # NetworkManager's name for the hotspot profile (never changes)
@@ -138,6 +145,14 @@ def version_key(v):
     return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
 
 
+CLOCK_WRONG = "clock"   # remote_version()'s reason when the Pi's date is off
+
+
+def clock_error(msg):
+    """True when a download failed because the Pi's date is wrong (its certificate check fails)."""
+    return any(t in msg for t in ("not yet valid", "certificate has expired", "CERTIFICATE_VERIFY_FAILED"))
+
+
 def remote_version():
     """(version, None) from GitHub, or (None, a plain-English reason)."""
     try:
@@ -150,10 +165,8 @@ def remote_version():
         return v, None
     except Exception as e:  # noqa
         msg = str(e)
-        if "not yet valid" in msg or "certificate has expired" in msg or "CERTIFICATE_VERIFY_FAILED" in msg:
-            return None, ("GitHub's security certificate didn't check out, which almost always means the Pi's "
-                          f"date is wrong (it thinks it's {time.strftime('%b %d, %Y')}). Press Update everything, "
-                          "which sets the clock first, or run:  sudo timedatectl set-ntp true")
+        if clock_error(msg):
+            return None, CLOCK_WRONG
         return None, f"Couldn't reach GitHub. Is the Pi online (not just on its own hotspot)?\n\n({msg})"
 
 
@@ -1441,7 +1454,8 @@ class UpdateWindow(tk.Toplevel):
         self.configure(bg=C["panel"])
         self.geometry("720x520")
         self.transient(app)
-        tk.Label(self, text=heading_text, bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+        self.head = tk.Label(self, text=heading_text, bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold"))
+        self.head.pack(
             anchor="w", padx=16, pady=(16, 2))
         self.status = tk.Label(self, text="Starting…", bg=C["panel"], fg=C["amber"], font=FONT_B, anchor="w",
                                justify="left", wraplength=680)
@@ -1466,6 +1480,10 @@ class UpdateWindow(tk.Toplevel):
         if not self.winfo_exists():
             return
         st, t0, t1, rb, log = update_state()
+        if not self.app_only and log.lstrip().startswith("== Checking for a newer"):
+            self.app_only = True   # opened for an update that only installs the Task Manager
+            self.head.config(text="🔄  Update RPi500+ Task Manager")
+            self.title("Update RPi500+ Task Manager")
         if log != self._last:
             self._last = log
             at_end = self.text.yview()[1] > 0.98
@@ -2736,7 +2754,14 @@ class App(tk.Tk):
         ttk.Button(vrow, text="🔗  Install link", command=self.act_install_link).pack(side="left", padx=(6, 0))
         self.t_version = tk.Label(m, text=f"This app: version {installed_version()}", bg=C["panel"], fg=C["dim"],
                                   font=FONT_S, anchor="w", justify="left", wraplength=300)
-        self.t_version.pack(fill="x", padx=10, pady=(4, 8))
+        self.t_version.pack(fill="x", padx=10, pady=(4, 0))
+        links = tk.Frame(m, bg=C["panel"])
+        links.pack(fill="x", padx=10, pady=(2, 8))
+        self.link_label(links, "⬇ Install newest now", self.act_reinstall).pack(side="left")
+        tk.Label(links, text=" · ", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(side="left")
+        self.link_label(links, "🕒 Fix date & time", self.act_clock_fix).pack(side="left")
+        tk.Label(links, text=" · ", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(side="left")
+        self.link_label(links, "GitHub", lambda: webbrowser.open(GITHUB_PAGE)).pack(side="left")
 
         if IS_PI5:   # Pi 5-class boards: Bluetooth shares the middle column with the NVMe SSD box
             col = tk.Frame(grid, bg=C["bg"])
@@ -3892,6 +3917,16 @@ class App(tk.Tk):
 
         def work():
             new, err = remote_version()
+            if err == CLOCK_WRONG:   # wrong date: fix the clock, then ask GitHub again
+                self.after(0, lambda: self.t_version.config(
+                    text=f"This app: version {have}  ·  the Pi's date was wrong, fixing it…", fg=C["amber"]))
+                rc, out = run_helper("clock-fix", timeout=60)
+                self.after(0, lambda: self.log("🕒 " + (out.strip().splitlines() or ["Clock checked"])[-1], ok=rc == 0))
+                new, err = remote_version()
+                if err == CLOCK_WRONG:
+                    err = ("The Pi's date is wrong and it couldn't be fixed from the internet, so GitHub can't be "
+                           f"reached securely (the Pi thinks it's {time.strftime('%b %d, %Y %I:%M %p')}).\n\n"
+                           "Set it by hand in a Terminal, then try again:\n  sudo date -s 'YYYY-MM-DD HH:MM'")
             self.after(0, lambda: shown(new, err))
 
         def shown(new, err):
@@ -3919,6 +3954,40 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def link_label(self, parent, text, command):
+        """A clickable, underlined link."""
+        lab = tk.Label(parent, text=text, bg=C["panel"], fg=C["accent"], cursor="hand2",
+                       font=(FAM, 9, "underline"))
+        lab.bind("<Button-1>", lambda e: command())
+        lab.bind("<Enter>", lambda e: lab.config(fg=C["fg"]))
+        lab.bind("<Leave>", lambda e: lab.config(fg=C["accent"]))
+        return lab
+
+    def act_clock_fix(self):
+        """Set the date and time from the internet (the helper tries time servers, then web servers)."""
+        self.run_action("Fix the date and time", lambda: run_helper("clock-fix", timeout=60))
+
+    def act_reinstall(self):
+        """Install the newest Task Manager from GitHub on this Pi, even if it's the same version (a repair)."""
+        for w in self.winfo_children():
+            if isinstance(w, UpdateWindow):
+                w.deiconify(); w.lift(); w.focus_force()
+                return
+        if update_state()[0] == "running":
+            UpdateWindow(self)
+            return
+        if not messagebox.askyesno(APP_NAME, "Download the newest RPi500+ Task Manager from GitHub and install it on "
+                                             "this Pi?\n\nIt fixes the Pi's date first if it's wrong, keeps your "
+                                             "settings, and takes about a minute. Use it to update, or to repair "
+                                             "the Task Manager if something's broken.", parent=self):
+            return
+
+        def started(rc):
+            if rc == 0:
+                UpdateWindow(self, app_only=True)
+        self.run_action("Install the newest Task Manager", lambda: run_helper("update", "start", "reinstall", timeout=30),
+                        on_done=started)
+
     def act_install_link(self):
         """Show the one-line install command (for another Pi) and the GitHub page."""
         w = tk.Toplevel(self)
@@ -3926,12 +3995,22 @@ class App(tk.Tk):
         w.configure(bg=C["panel"])
         w.transient(self)
         w.resizable(False, False)
-        tk.Label(w, text="🔗  Install on another Pi", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
-            anchor="w", padx=16, pady=(16, 4))
+        tk.Label(w, text="🔗  Install links", bg=C["panel"], fg=C["fg"], font=(FAM, 15, "bold")).pack(
+            anchor="w", padx=16, pady=(16, 6))
+        here = tk.Frame(w, bg=C["panel"])
+        here.pack(fill="x", padx=16)
+        tk.Label(here, text="This Pi:", bg=C["panel"], fg=C["fg"], font=FONT_B).pack(side="left")
+        self.link_label(here, "⬇ Install the newest version now", lambda: (w.destroy(), self.act_reinstall())).pack(
+            side="left", padx=8)
+        self.link_label(here, "🕒 Fix date & time", self.act_clock_fix).pack(side="left")
+        tk.Label(w, text="Both fix the Pi's date first if it's wrong, so downloads work.", bg=C["panel"],
+                 fg=C["dim"], font=FONT_S).pack(anchor="w", padx=16, pady=(2, 12))
+        tk.Label(w, text="Another Pi:", bg=C["panel"], fg=C["fg"], font=FONT_B).pack(anchor="w", padx=16)
         tk.Label(w, text="On a Raspberry Pi 500+, Pi 500 or Pi 5, open a Terminal, paste this line and press Enter. "
-                         "It downloads the newest version from GitHub and installs it. Then restart the Pi.",
+                         "It sets the Pi's date if it's wrong, then downloads the newest version from GitHub and "
+                         "installs it. Then restart the Pi.",
                  bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=560).pack(anchor="w", padx=16)
-        e = tk.Entry(w, font=("DejaVu Sans Mono", 9), width=78, relief="flat", bg=C["bg"], fg=C["fg"],
+        e = tk.Entry(w, font=("DejaVu Sans Mono", 8), width=110, relief="flat", bg=C["bg"], fg=C["fg"],
                      readonlybackground=C["bg"], insertbackground=C["fg"])
         e.insert(0, INSTALL_CMD)
         e.config(state="readonly")
@@ -3947,7 +4026,7 @@ class App(tk.Tk):
         ttk.Button(row, text="📋  Copy install command", style="Accent.TButton",
                    command=lambda: copy(INSTALL_CMD, "Install command")).pack(side="left")
         ttk.Button(row, text="Copy page link", command=lambda: copy(GITHUB_PAGE, "Page link")).pack(side="left", padx=6)
-        ttk.Button(row, text="Open GitHub page", command=lambda: webbrowser.open(GITHUB_PAGE)).pack(side="left")
+        self.link_label(row, "Open GitHub page", lambda: webbrowser.open(GITHUB_PAGE)).pack(side="left", padx=4)
         info.pack(side="left", padx=8)
         ttk.Button(row, text="Esc  Close", command=w.destroy).pack(side="right")
         w.bind("<Escape>", lambda ev: w.destroy())

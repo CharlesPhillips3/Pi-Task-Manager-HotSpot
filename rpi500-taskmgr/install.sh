@@ -39,6 +39,9 @@ warn() { echo "   ! $*"; }
 
 echo "Installing RPi500+ Task Manager for user: $USER_NAME"
 
+step "Checking the Pi's date and time (a wrong date makes downloads fail)"
+bash "$HERE/rpi500-helper" clock-fix || warn "Couldn't check the clock (no internet?) — continuing"
+
 step "Installing packages"
 apt-get update -qq || warn "apt update failed (offline?) — continuing"
 apt-get install -y python3-tk python3-psutil python3-qrcode iw rfkill curl \
@@ -71,6 +74,10 @@ cat > /usr/local/bin/rpi500-web <<'EOF'
 exec python3 /opt/rpi500-taskmgr/rpi500_web.py "$@"
 EOF
 chmod 755 /usr/local/bin/rpi500-web
+
+step "Keeping the date and time right"
+# A Pi has no clock battery: a wrong date makes apt, GitHub and every https download fail.
+/usr/local/bin/rpi500-helper clock-auto on
 
 step "Letting the app run its root helper without a password prompt"
 TMP_SUDO="$(mktemp)"

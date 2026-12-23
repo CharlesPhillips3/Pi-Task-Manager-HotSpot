@@ -38,11 +38,13 @@ A Windows-style Task Manager for the Raspberry Pi 400 (Raspberry Pi OS Bookworm 
 **One line (easiest).** Open a Terminal on the Pi, paste this and press Enter:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
+d=$( (curl -sI -m 6 http://deb.debian.org; curl -skI -m 6 https://github.com) | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -1); [ -n "$d" ] && sudo date -s "$d" >/dev/null; curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
 sudo reboot
 ```
 
-It downloads the newest version from this repo, fixes the Pi's clock first if it's wrong, and runs the installer. Install options work the same way, e.g. `... | sudo SKIP_AI=1 bash`. The same line also updates an existing install. Inside the app, **Tools → 🔗 Install link** shows this line with a Copy button, for setting up another Pi.
+The first part sets the Pi's date from the internet (a wrong date makes every download fail), then it downloads the newest version from this repo and runs the installer. Install options work the same way, e.g. `... | sudo SKIP_AI=1 bash`. The same line also updates an existing install. Inside the app, **Tools → 🔗 Install link** shows this line with a Copy button, for setting up another Pi.
+
+**Already installed?** Under the version on the Tools tab there are clickable links: **⬇ Install newest now** (downloads and installs the newest version, even if it's the same one, so it also repairs a broken install), **🕒 Fix date & time**, and **GitHub**.
 
 **Or by hand.** Copy this folder to the Pi, open a terminal in it, and run:
 
@@ -168,6 +170,8 @@ If the hotspot is running, switching restarts it and connected devices rejoin af
 **Graphics boost.** The Performance box has four steps for the graphics chip: **Off** (500 MHz, stock), **Stage 1** (600 MHz), **Stage 2** (700 MHz with a small voltage step, `over_voltage=4`) and **Stage 3** (750 MHz, `over_voltage=6`, the usual top speed for a Pi 4 graphics chip; many boards manage it, some don't). Higher stages run warmer. Faster graphics means a smoother desktop, video and browser scrolling. It applies after a reboot and works alongside the CPU stages: the Pi always gets whichever voltage is higher, what the CPU stage needs or what the graphics stage needs, and CPU Stage 3 runs graphics at 750 MHz on its own. On a Pi 5-class board the stages are 1000, 1100 and 1150 MHz. After changing it, run the 🎮 Graphics test. If the screen glitches or the Pi freezes, pick a lower step and reboot (or, from the command line, `sudo rpi400-helper gpu-boost off`, or `1`, `2`, `3`).
 
 **🎮 Graphics test.** Next to the Stability test. It runs **glmark2**, a free graphics benchmark (it offers to install it the first time), in a window of moving 3D scenes. **Score** (about 6 minutes) gives a number to compare: run it once at each Graphics boost setting and the **Your results** list shows which is fastest (★ best). **Stress 5 / 10 min** keeps it drawing to check a setting is stable. While it runs you see the graphics chip's real speed, the temperature and the throttle lights. It also checks the boost really took effect: if the Pi is still at the old speed it tells you to reboot first. It ends with PASSED, STABLE BUT HELD BACK, POWER PROBLEM or FAILED. If the Pi freezes mid-test, the app tells you which setting caused it the next time it starts.
+
+**Date and time stay right by themselves.** A Pi has no clock battery, and a wrong date makes apt, GitHub and every download fail ("Not live until …", "is not signed", certificate errors). The Task Manager checks the clock at start-up and every 15 minutes (`rpi400-clock.timer`): it tries the normal time servers, then reads the time from a web server, which also works on networks that block time servers. Installing, updating and **Check for app update** fix the clock first too. By hand: `sudo rpi400-helper clock-fix`; to turn the automatic check off: `sudo rpi400-helper clock-auto off`.
 
 **Check for app update.** Under Update everything, the Tools tab shows the installed version. **🔄 Check for app update** asks GitHub for the newest version and, if there's a newer one, installs just the Task Manager (about a minute, settings kept, nothing else on the Pi is touched). From a terminal: `sudo rpi400-helper update start app`.
 

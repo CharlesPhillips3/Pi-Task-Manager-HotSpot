@@ -59,16 +59,16 @@ Use one edition per Pi. **Update everything** removes any other edition it finds
 
 ## Install
 
-**One line:** open a Terminal on the Pi and run the line for your Pi, then `sudo reboot`.
+**One line:** open a Terminal on the Pi and run the line for your Pi, then `sudo reboot`. The first part of each line sets the Pi's date from the internet, so it works even when the date is wrong.
 
 RPi400 / Pi 4:
 ```
-curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
+d=$( (curl -sI -m 6 http://deb.debian.org; curl -skI -m 6 https://github.com) | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -1); [ -n "$d" ] && sudo date -s "$d" >/dev/null; curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi400-taskmgr/get.sh | sudo bash
 ```
 
 RPi500+ / Pi 500 / Pi 5:
 ```
-curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi500-taskmgr/get.sh | sudo bash
+d=$( (curl -sI -m 6 http://deb.debian.org; curl -skI -m 6 https://github.com) | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -1); [ -n "$d" ] && sudo date -s "$d" >/dev/null; curl -fsSL https://raw.githubusercontent.com/CharlesPhillips3/Pi-Task-Manager-HotSpot/main/rpi500-taskmgr/get.sh | sudo bash
 ```
 
 Any edition, by hand: copy the folder for your Pi onto it, open a terminal in that folder, and run:

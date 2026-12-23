@@ -108,6 +108,58 @@ set_conf() {   # set_conf KEY VALUE  (in /etc/rpi400-taskmgr.conf)
     sed -i "/^$1=/d" "$CONF"; echo "$1=$2" >> "$CONF"
 }
 
+# ---- clock: a Pi has no clock battery, and a wrong date breaks apt, GitHub and every https download
+CLOCK_SVC=/etc/systemd/system/rpi400-clock.service
+CLOCK_TIMER=/etc/systemd/system/rpi400-clock.timer
+web_time() {   # prints the time (epoch seconds) from a web server's Date header, or nothing
+    local u d
+    # plain http first: it works while the date is wrong, when https can't
+    for u in http://deb.debian.org/debian/ http://archive.raspberrypi.com/ http://www.google.com/ \
+             http://www.msftconnecttest.com/connecttest.txt http://1.1.1.1/; do
+        d=$(curl -fsI --max-time 6 "$u" 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+        [ -n "$d" ] && date -d "$d" +%s 2>/dev/null && return 0
+    done
+    # last resort (networks that block plain http): read only the Date header over https without checking
+    # the certificate; nothing is downloaded or run, so this can only ever set the clock
+    for u in https://github.com/ https://www.google.com/; do
+        d=$(curl -skI --max-time 6 "$u" 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+        [ -n "$d" ] && date -d "$d" +%s 2>/dev/null && return 0
+    done
+    return 1
+}
+clock_fix() {   # clock_fix [quiet] — fix the date if it's more than 2 minutes off. 0 = right (now), 1 = couldn't check
+    local web now diff i q="${1:-}"
+    if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+        timedatectl set-ntp true >/dev/null 2>&1
+        systemctl restart systemd-timesyncd >/dev/null 2>&1
+        for i in $(seq 1 10); do
+            [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && break
+            sleep 1
+        done
+    fi
+    # Check against a web server's clock too: works even where time servers are blocked (work networks).
+    web=$(web_time) || { [ -z "$q" ] && echo "   (couldn't reach a web server to check the clock)"; return 1; }
+    now=$(date +%s); diff=$(( web - now )); diff=${diff#-}
+    if [ "$diff" -gt 120 ]; then
+        echo "   The Pi's clock was wrong: $(date '+%b %d, %Y %I:%M %p')"
+        date -s "@$web" >/dev/null && echo "   Set it to:              $(date '+%b %d, %Y %I:%M %p')"
+        command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
+        hwclock -w >/dev/null 2>&1   # Pi 5 / 500: keep the real-time clock right too (needs its battery to survive power-off)
+    else
+        [ -z "$q" ] && echo "   Clock is right: $(date '+%b %d, %Y %I:%M %p')"
+    fi
+    return 0
+}
+clock_auto_on() {   # check the clock at start-up and every 15 minutes
+    printf '%s\n' "[Unit]" "Description=RPi400 Task Manager: keep the date and time right" \
+        "After=network-online.target" "Wants=network-online.target" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/bin/rpi400-helper clock-fix quiet" > "$CLOCK_SVC"
+    printf '%s\n' "[Unit]" "Description=RPi400 Task Manager: check the date and time regularly" "" \
+        "[Timer]" "OnBootSec=20s" "OnUnitActiveSec=15min" "" "[Install]" "WantedBy=timers.target" > "$CLOCK_TIMER"
+    systemctl daemon-reload
+    systemctl enable --now rpi400-clock.timer >/dev/null 2>&1
+}
+
 GOV_UNIT=/etc/systemd/system/rpi400-cpumode.service
 gov_keep_off() {
     [ -f "$CONF" ] && sed -i '/^CPU_KEEP=/d' "$CONF"
@@ -683,6 +735,21 @@ gov)
         echo "CPU mode set to $g (resets to normal after a reboot)"
     fi
     ;;
+clock-fix)   # clock-fix [quiet] — set the date and time from the internet if they're off
+    if [ "${2:-}" = quiet ]; then clock_fix quiet; exit $?; fi
+    echo "Checking the Pi's date and time…"
+    if clock_fix; then echo "Date and time: $(date '+%A %B %d, %Y  %I:%M %p')"; else
+        echo "Couldn't reach the internet to check the time. Connect to a network with internet and try again."; exit 1; fi
+    ;;
+clock-auto)   # clock-auto on|off|status — keep the clock right automatically (on by default)
+    case "${2:-status}" in
+    on) clock_auto_on; echo "The Pi now checks its date and time at start-up and every 15 minutes." ;;
+    off) systemctl disable --now rpi400-clock.timer >/dev/null 2>&1; rm -f "$CLOCK_SVC" "$CLOCK_TIMER"
+         systemctl daemon-reload; echo "Automatic clock checks are off." ;;
+    status) systemctl is-enabled rpi400-clock.timer >/dev/null 2>&1 && echo on || echo off ;;
+    *) echo "usage: rpi400-helper clock-auto on|off|status"; exit 2 ;;
+    esac
+    ;;
 gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     case "${2:-status}" in
     on)
@@ -848,7 +915,8 @@ update)   # update start | run USER | status — update everything on the Pi
         who="${SUDO_USER:-}"
         [ -n "$who" ] && [ "$who" != root ] || who="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3!="root" && $3!="lightdm"{print $3; exit}')"
         [ -n "$who" ] || who="$(getent passwd 1000 | cut -d: -f1)"
-        mode=all; [ "${3:-}" = app ] && mode=app   # "update start app" = only this Task Manager
+        mode=all   # "update start app" = only this Task Manager; "update start reinstall" = same, even if it's current
+        case "${3:-}" in app) mode=app ;; reinstall) mode=reinstall ;; esac
         echo "running $(date +%s) 0 0" > "$UPD_STATE"; chmod 644 "$UPD_STATE"
         : > "$UPD_LOG"; chmod 644 "$UPD_LOG"
         # Runs apart from the app, so closing the app (or the web page restarting) can't interrupt it
@@ -860,13 +928,14 @@ update)   # update start | run USER | status — update everything on the Pi
         else
             setsid nohup "$0" update run "$who" "$mode" >/dev/null 2>&1 < /dev/null &
         fi
-        [ "$mode" = app ] && { echo "Checking GitHub for a newer RPi400 Task Manager…"; exit 0; }
+        [ "$mode" != all ] && { echo "Getting the newest RPi400 Task Manager from GitHub…"; exit 0; }
         echo "Update started. It can take 5 to 30 minutes. Keep the Pi powered on."
         ;;
     run)
         exec >>"$UPD_LOG" 2>&1
         who="${3:-$(getent passwd 1000 | cut -d: -f1)}"
         mode="${4:-all}"
+        force=""; [ "$mode" = reinstall ] && { force=1; mode=app; }
         home="$(getent passwd "$who" | cut -d: -f6)"
         start=$(read -r _ t _ 2>/dev/null < "$UPD_STATE"; echo "${t:-$(date +%s)}")
         tmp=$(mktemp -d /tmp/rpi400-update.XXXXXX)
@@ -885,29 +954,6 @@ update)   # update start | run USER | status — update everything on the Pi
         }
         fetch() {   # fetch URL DIR — download a GitHub project and unpack it into DIR
             mkdir -p "$2" && curl -fsSL --retry 2 --max-time 300 "$1" | tar -xz -C "$2" --strip-components=1
-        }
-        clock_fix() {   # The Pi has no clock battery: if its date is wrong, apt and GitHub refuse to work
-            local web now diff i
-            if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
-                timedatectl set-ntp true >/dev/null 2>&1
-                systemctl restart systemd-timesyncd >/dev/null 2>&1
-                for i in $(seq 1 15); do
-                    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && break
-                    sleep 1
-                done
-            fi
-            # Check against a web server's clock too: works even where time servers are blocked (work networks).
-            # Plain http on purpose, since https itself fails while the date is wrong.
-            web=$(curl -fsI --max-time 10 http://deb.debian.org/debian/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
-            web=$(date -d "$web" +%s 2>/dev/null) || { echo "   (couldn't double-check the clock)"; return 0; }
-            now=$(date +%s); diff=$(( web - now )); diff=${diff#-}
-            if [ "$diff" -gt 300 ]; then
-                echo "   The Pi's clock was wrong: $(date '+%b %d, %Y %I:%M %p')"
-                date -s "@$web" >/dev/null && echo "   Set it to:              $(date '+%b %d, %Y %I:%M %p')"
-                command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
-            else
-                echo "   Clock is right: $(date '+%b %d, %Y %I:%M %p')"
-            fi
         }
         if [ "$mode" = app ]; then
             echo "== Checking for a newer RPi400 Task Manager $(date '+%A %B %d, %Y at %I:%M %p')"
@@ -1030,8 +1076,9 @@ update)   # update start | run USER | status — update everything on the Pi
         have="$(cat "/opt/$EDITION-taskmgr/VERSION" 2>/dev/null || echo 0)"
         if fetch "$TM_REPO" "$tmp/tm" && [ -f "$tmp/tm/$EDITION-taskmgr/install.sh" ]; then
             new="$(cat "$tmp/tm/$EDITION-taskmgr/VERSION" 2>/dev/null || echo 0)"
-            if [[ "$new" > "$have" ]]; then
-                echo "   Installing version $new (this Pi had ${have/#0/an earlier version})…"
+            if [[ "$new" > "$have" ]] || [ -n "$force" ]; then
+                if [ "$new" = "$have" ]; then echo "   Reinstalling version $new…"
+                else echo "   Installing version $new (this Pi had ${have/#0/an earlier version})…"; fi
                 if ( cd "$tmp/tm/$EDITION-taskmgr" && SUDO_USER="$who" SKIP_AUTOLOGIN=1 SKIP_AI=1 bash install.sh < /dev/null ) > "$tmp/tm-install.log" 2>&1; then
                     echo "   Done. Close and reopen the Task Manager (or restart the Pi) to use it."
                     touch "$tmp/reboot"
@@ -1458,7 +1505,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac
