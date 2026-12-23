@@ -891,6 +891,79 @@ ssh-set)   # ssh-set on|off|status — log in to the Pi from another computer
     *) echo "usage: rpi500-helper ssh-set on|off|status"; exit 2 ;;
     esac
     ;;
+gov-idle)   # gov-idle on|off — used while nobody's using the Pi: Battery saver, then back to what it was
+    before=/run/rpi500-gov-before
+    case "${2:-}" in
+    on) [ -f "$before" ] || cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$before" 2>/dev/null
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo powersave > "$f"; done ;;
+    off) g=$(cat "$before" 2>/dev/null); rm -f "$before"
+         case "$g" in powersave|ondemand|performance|schedutil|conservative) ;; *) g=ondemand ;; esac
+         [ "$(conf_get CPU_KEEP)" = performance ] && g=performance
+         for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$g" > "$f"; done ;;
+    *) echo "usage: rpi500-helper gov-idle on|off"; exit 2 ;;
+    esac
+    ;;
+power-in)   # power-in shutdown|restart MINUTES | cancel | status
+    case "${2:-status}" in
+    shutdown|restart)
+        m="${3:-}"; [[ "$m" =~ ^[0-9]{1,4}$ ]] || { echo "Minutes must be a number"; exit 2; }
+        shutdown "$([ "$2" = restart ] && echo -r || echo -h)" "+$m" >/dev/null 2>&1 \
+            && echo "The Pi will $([ "$2" = restart ] && echo restart || echo shut down) in $m minute(s), at $(date -d "+$m min" '+%I:%M %p')." ;;
+    cancel) shutdown -c >/dev/null 2>&1; echo "Cancelled." ;;
+    status) f=/run/systemd/shutdown/scheduled
+            if [ -f "$f" ]; then u=$(sed -n 's/^USEC=//p' "$f"); m=$(sed -n 's/^MODE=//p' "$f")
+                 echo "$m $(date -d "@$((u / 1000000))" '+%I:%M %p')"; else echo none; fi ;;
+    *) echo "usage: rpi500-helper power-in shutdown|restart MINUTES | cancel | status"; exit 2 ;;
+    esac
+    ;;
+power-daily)   # power-daily shutdown HH:MM [WAKE_HH:MM] | restart HH:MM | off | status
+    PW_SVC=/etc/systemd/system/rpi500-power.service; PW_TMR=/etc/systemd/system/rpi500-power.timer
+    hm() { [[ "$1" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; }
+    case "${2:-status}" in
+    shutdown|restart)
+        hm "${3:-}" || { echo "Time must be HH:MM (24-hour)"; exit 2; }
+        wake="${4:-}"
+        if [ -n "$wake" ]; then
+            hm "$wake" || { echo "Wake time must be HH:MM (24-hour)"; exit 2; }
+            [ -e /sys/class/rtc/rtc0/wakealarm ] || { echo "This Pi can't wake itself up (only Pi 5 / 500 have the clock for it)."; exit 1; }
+        fi
+        set_conf POWER_ACTION "$2"; set_conf POWER_AT "$3"; set_conf POWER_WAKE "$wake"
+        printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: daily $2" "" "[Service]" "Type=oneshot" \
+            "ExecStart=/usr/local/bin/rpi500-helper power-run" > "$PW_SVC"
+        printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: daily $2 at $3" "" "[Timer]" "OnCalendar=*-*-* $3:00" \
+            "" "[Install]" "WantedBy=timers.target" > "$PW_TMR"
+        systemctl daemon-reload; systemctl enable --now rpi500-power.timer >/dev/null 2>&1
+        echo "Every day at $3 the Pi will $([ "$2" = restart ] && echo restart || echo shut down)$([ -n "$wake" ] && echo ", and wake up again at $wake")." ;;
+    off) systemctl disable --now rpi500-power.timer >/dev/null 2>&1; rm -f "$PW_SVC" "$PW_TMR"; systemctl daemon-reload
+         set_conf POWER_ACTION ""; echo "No daily shut-down or restart." ;;
+    status) if systemctl is-enabled rpi500-power.timer >/dev/null 2>&1; then
+                echo "$(conf_get POWER_ACTION) $(conf_get POWER_AT) $(conf_get POWER_WAKE)"; else echo none; fi ;;
+    *) echo "usage: rpi500-helper power-daily shutdown HH:MM [WAKE] | restart HH:MM | off | status"; exit 2 ;;
+    esac
+    ;;
+power-run)   # run by rpi500-power.timer
+    act="$(conf_get POWER_ACTION)"; wake="$(conf_get POWER_WAKE)"
+    case "$act" in
+    restart) systemctl reboot ;;
+    shutdown)
+        if [ -n "$wake" ] && [ -e /sys/class/rtc/rtc0/wakealarm ]; then
+            t=$(date -d "$wake" +%s); [ "$t" -le "$(date +%s)" ] && t=$(date -d "tomorrow $wake" +%s)
+            echo 0 > /sys/class/rtc/rtc0/wakealarm; echo "$t" > /sys/class/rtc/rtc0/wakealarm
+            hwclock -w >/dev/null 2>&1
+            systemctl halt        # Pi 5: the real-time clock alarm starts it again from halt
+        else
+            systemctl poweroff
+        fi ;;
+    esac
+    ;;
+wake-in)   # wake-in MINUTES — shut down now and start again by itself after MINUTES (Pi 5 / 500)
+    m="${2:-}"; [[ "$m" =~ ^[0-9]{1,5}$ ]] && [ "$m" -ge 2 ] || { echo "Minutes must be 2 or more"; exit 2; }
+    [ -e /sys/class/rtc/rtc0/wakealarm ] || { echo "This Pi can't wake itself up (only Pi 5 / 500 have the clock for it)."; exit 1; }
+    hwclock -w >/dev/null 2>&1
+    echo 0 > /sys/class/rtc/rtc0/wakealarm; echo "+$((m * 60))" > /sys/class/rtc/rtc0/wakealarm
+    echo "Shutting down. The Pi starts again by itself at $(date -d "+$m min" '+%I:%M %p')."
+    systemctl halt
+    ;;
 gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     case "${2:-status}" in
     on)
@@ -1647,7 +1720,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi500-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|screen-blank on|off|status|ssh-set on|off|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi500-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|screen-blank on|off|status|ssh-set on|off|status|gov-idle on|off|power-in shutdown|restart MIN|cancel|status|power-daily shutdown HH:MM [WAKE]|restart HH:MM|off|status|wake-in MIN|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

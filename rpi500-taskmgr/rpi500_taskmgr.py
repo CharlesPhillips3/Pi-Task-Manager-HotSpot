@@ -15,6 +15,7 @@ Tabs
   F7 Time       - clock, time zone, internet time, time servers, real-time clock, taskbar clock layout
   F8 Apps       - one-click install / update of your apps and everyday apps, plus three little games
   F9 Pi settings - screen resolution / refresh rate / rotation / scale, dark mode, screen blanking, SSH
+  F10 Power & lock - screen off / battery saver / lock when idle, lock now, shut-down timers, daily schedule, wake-up
 
 Anything that needs root goes through /usr/local/bin/rpi500-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -1005,6 +1006,77 @@ def set_dark_mode(on):
     p = os.path.expanduser("~/.config/gtk-3.0/settings.ini")
     ini_set(p, "Settings", {"gtk-theme-name": theme, "gtk-application-prefer-dark-theme": "1" if on else "0"})
     return True, f"{'Dark' if on else 'Light'} mode on ({theme}). Apps already open may need reopening."
+
+
+# ---------------------------------------------------------------- Power & lock tab
+IDLE_CONF = os.path.expanduser("~/.config/rpi500-taskmgr/idle.json")
+IDLE_ENTRY = os.path.expanduser("~/.config/autostart/rpi500-idle.desktop")
+IDLE_TAG = "rpi500-idle"   # the name the idle watcher runs under, so it can be found and restarted
+IDLE_CHOICES = (("Never", 0), ("1 minute", 60), ("2 minutes", 120), ("5 minutes", 300), ("10 minutes", 600),
+                ("15 minutes", 900), ("30 minutes", 1800), ("1 hour", 3600), ("2 hours", 7200))
+LOCK_COLOR = "1b1f2a"
+
+
+def idle_load():
+    try:
+        with open(IDLE_CONF) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    return {k: int(d.get(k, 0) or 0) for k in ("screen", "lock", "saver")}
+
+
+def idle_tools():
+    """Which of the programs the idle watcher needs are installed (Wayland desktop)."""
+    return {t: bool(shutil.which(t)) for t in ("swayidle", "wlopm", "swaylock")}
+
+
+def idle_command(cfg):
+    """The swayidle command line for these settings (or None when everything is 'Never')."""
+    parts = []
+    if cfg["saver"]:
+        parts += ["timeout", str(cfg["saver"]), f"sudo -n {HELPER} gov-idle on", "resume", f"sudo -n {HELPER} gov-idle off"]
+    if cfg["screen"]:
+        parts += ["timeout", str(cfg["screen"]), "wlopm --off '*'", "resume", "wlopm --on '*'"]
+    if cfg["lock"]:
+        parts += ["timeout", str(cfg["lock"]), f"swaylock -f -c {LOCK_COLOR}"]
+    if not parts:
+        return None
+    return ["swayidle", "-w"] + parts
+
+
+def idle_apply(cfg):
+    """Save the settings, (re)start the idle watcher now, and start it with the desktop from now on."""
+    os.makedirs(os.path.dirname(IDLE_CONF), exist_ok=True)
+    with open(IDLE_CONF, "w") as f:
+        json.dump(cfg, f)
+    run(["pkill", "-f", f"^{IDLE_TAG} "], 3)
+    cmd = idle_command(cfg)
+    if not cmd:
+        try:
+            os.remove(IDLE_ENTRY)
+        except OSError:
+            pass
+        return True, "Nothing happens when the Pi is left alone."
+    script = os.path.join(os.path.dirname(IDLE_CONF), "idle.sh")
+    with open(script, "w") as f:   # the start-up entry runs this, so no quoting has to survive the desktop file
+        f.write("#!/bin/bash\n# Written by the RPi500+ Task Manager (Power & lock tab)\n"
+                f"exec -a {IDLE_TAG} " + " ".join(shlex.quote(x) for x in cmd) + "\n")
+    os.chmod(script, 0o755)
+    os.makedirs(os.path.dirname(IDLE_ENTRY), exist_ok=True)
+    with open(IDLE_ENTRY, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Screen off & lock when idle (RPi500+ Task Manager)\n"
+                f"Exec=/bin/bash {script}\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+    try:
+        subprocess.Popen(["/bin/bash", script], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return False, f"Couldn't start it: {e}"
+    return True, "Saved. It works now and after every restart."
+
+
+def idle_running():
+    return run(["pgrep", "-f", f"^{IDLE_TAG} "], 2)[0] == 0
 
 
 def fmt_dur(sec):
@@ -3266,7 +3338,7 @@ class App(tk.Tk):
         self._ai_models_seen = None
 
         self.status_var = tk.StringVar(
-            value="F1–F9 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
+            value="F1–F10 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
                   "Ctrl+H hotspot · Ctrl+U update · Ctrl+Q quit")
 
         self._build_header()
@@ -3283,7 +3355,7 @@ class App(tk.Tk):
         tabs = [("  Overview  ", self._build_overview), ("  Processes  ", self._build_processes),
                 ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
                 ("  Time  ", self._build_time), ("  Apps  ", self._build_apps),
-                ("  Pi settings  ", self._build_settings)]
+                ("  Pi settings  ", self._build_settings), ("  Power & lock  ", self._build_power)]
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
@@ -4106,9 +4178,9 @@ class App(tk.Tk):
 
     # ---------- keys
     def _bind_keys(self):
-        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9")):
+        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10")):
             self.bind_all(f"<{key}>", lambda e, i=i: self.nb.select(i))
-            self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, i=i: self.nb.select(i))
+            self.bind_all(f"<Alt-Key-{(i + 1) % 10}>", lambda e, i=i: self.nb.select(i))   # Alt+1 … Alt+9, Alt+0
         self.bind_all("<Control-m>", lambda e: self._not_typing(e) and self.act_clean_memory())
         self.bind_all("<Control-u>", lambda e: self._not_typing(e) and self.act_update())
         self.bind_all("<Control-b>", lambda e: self._not_typing(e) and self.act_bt_rescue())
@@ -4764,6 +4836,221 @@ class App(tk.Tk):
 
     def act_ssh(self, on):
         self.run_action("SSH " + ("on" if on else "off"), lambda: run_helper("ssh-set", "on" if on else "off", timeout=30))
+
+    # ---------- Power & lock
+    def _build_power(self, f):
+        grid = tk.Frame(f, bg=C["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=8)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="pow")
+        self._pw_loaded = False
+
+        def box(title, r, c, **kw):
+            lf = panel(grid)
+            lf.grid(row=r, column=c, sticky="nsew", padx=(0, 6) if c < 2 else 0, pady=(0, 6), **kw)
+            heading(lf, title).pack(fill="x", padx=10, pady=(8, 4))
+            return lf
+
+        def note(parent, text):
+            lab = tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                           anchor="w")
+            lab.pack(fill="x", padx=10, pady=(2, 6))
+            return lab
+
+        names = [n for n, _ in IDLE_CHOICES]
+
+        def pick(parent, text):
+            tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w").pack(fill="x", padx=10)
+            cb = ttk.Combobox(parent, state="readonly", values=names)
+            cb.pack(fill="x", padx=10, pady=(0, 6))
+            cb.current(0)
+            return cb
+
+        idle = box("When nobody's using the Pi", 0, 0, rowspan=2)
+        self.pw_saver = pick(idle, "Slow down (Battery saver) after")
+        self.pw_screen = pick(idle, "Turn the screen off after")
+        self.pw_lock = pick(idle, "Lock the screen after")
+        ttk.Button(idle, text="Save", style="Accent.TButton", command=self.act_idle_save).pack(fill="x", padx=10, pady=(4, 4))
+        self.pw_idle_note = note(idle, "")
+        note(idle, "A Raspberry Pi can't sleep like a PC (it has no sleep mode), so this is the closest: the screen "
+                   "switches off and the CPU slows down, and both come straight back when you move the mouse or "
+                   "press a key. The CPU goes back to the mode you'd picked.")
+        self.pw_install_btn = ttk.Button(idle, text="Install what's needed", command=self.act_idle_install)
+
+        lk = box("Screen lock", 0, 1)
+        ttk.Button(lk, text="🔒  Lock now", style="Accent.TButton", command=self.act_lock_now).pack(fill="x", padx=10)
+        note(lk, "Unlock with your Pi password (the one you use for sudo). Set how soon it locks by itself on the left. "
+                 "If you've never set a password, set one first in Raspberry Pi Configuration, or you can't unlock.")
+
+        sch = box("Shut down or restart", 1, 1)
+        row = tk.Frame(sch, bg=C["panel"])
+        row.pack(fill="x", padx=10)
+        self.pw_in_what = ttk.Combobox(row, state="readonly", values=("Shut down", "Restart"), width=10)
+        self.pw_in_what.current(0)
+        self.pw_in_what.pack(side="left")
+        tk.Label(row, text=" in ", bg=C["panel"], fg=C["fg"], font=FONT).pack(side="left")
+        self.pw_in_min = ttk.Combobox(row, values=("5", "10", "15", "30", "60", "120"), width=5)
+        self.pw_in_min.set("30")
+        self.pw_in_min.pack(side="left")
+        tk.Label(row, text=" minutes", bg=C["panel"], fg=C["fg"], font=FONT).pack(side="left")
+        brow = tk.Frame(sch, bg=C["panel"])
+        brow.pack(fill="x", padx=10, pady=(6, 0))
+        ttk.Button(brow, text="Start timer", command=self.act_power_in).pack(side="left", fill="x", expand=True)
+        ttk.Button(brow, text="Cancel", command=lambda: self.run_action("Cancel shut-down timer",
+                                                                        lambda: run_helper("power-in", "cancel"),
+                                                                        on_done=lambda rc: self._pw_refresh())).pack(side="left", padx=(6, 0))
+        self.pw_in_note = note(sch, "")
+
+        day = box("Every day", 0, 2, rowspan=2)
+        self.pw_day_what = ttk.Combobox(day, state="readonly", values=("Nothing", "Shut down", "Restart"))
+        self.pw_day_what.current(0)
+        self.pw_day_what.pack(fill="x", padx=10)
+        trow = tk.Frame(day, bg=C["panel"])
+        trow.pack(fill="x", padx=10, pady=(6, 0))
+        tk.Label(trow, text="at", bg=C["panel"], fg=C["fg"], font=FONT).pack(side="left")
+        self.pw_day_at = ttk.Entry(trow, width=7)
+        self.pw_day_at.insert(0, "23:00")
+        self.pw_day_at.pack(side="left", padx=6)
+        tk.Label(trow, text="(24-hour)", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(side="left")
+        self.pw_wake_ok = os.path.exists("/sys/class/rtc/rtc0/wakealarm")
+        self.pw_wake_var = tk.BooleanVar(value=False)
+        wrow = tk.Frame(day, bg=C["panel"])
+        wrow.pack(fill="x", padx=10, pady=(6, 0))
+        self.pw_wake_cb = ttk.Checkbutton(wrow, text="and start again at", variable=self.pw_wake_var)
+        self.pw_wake_cb.pack(side="left")
+        self.pw_wake_at = ttk.Entry(wrow, width=7)
+        self.pw_wake_at.insert(0, "07:00")
+        self.pw_wake_at.pack(side="left", padx=6)
+        if not self.pw_wake_ok:
+            for w in (self.pw_wake_cb, self.pw_wake_at):
+                w.config(state="disabled")
+        ttk.Button(day, text="Save", style="Accent.TButton", command=self.act_power_daily).pack(fill="x", padx=10, pady=(8, 4))
+        self.pw_day_note = note(day, "")
+        note(day, "Starting again by itself needs a Pi 5 / 500 (its real-time clock wakes it up)." if not self.pw_wake_ok else
+                  "The Pi 5's real-time clock starts it again at the wake-up time. Without a clock battery that only "
+                  "works while it stays plugged in.")
+        if self.pw_wake_ok:
+            wk = tk.Frame(day, bg=C["panel"])
+            wk.pack(fill="x", padx=10, pady=(4, 8))
+            tk.Label(wk, text="Shut down now and start again in", bg=C["panel"], fg=C["fg"], font=FONT_S).pack(side="left")
+            self.pw_wake_in = ttk.Combobox(wk, values=("10", "30", "60", "120", "480"), width=5)
+            self.pw_wake_in.set("60")
+            self.pw_wake_in.pack(side="left", padx=4)
+            tk.Label(wk, text="min", bg=C["panel"], fg=C["fg"], font=FONT_S).pack(side="left")
+            ttk.Button(wk, text="Go", width=4, command=self.act_wake_in).pack(side="left", padx=4)
+
+    def _update_power(self, sd=None):
+        if self._on_tab_idx() != 9 or self._pw_loaded:
+            return
+        self._pw_loaded = True
+        cfg = idle_load()
+        secs = [s for _, s in IDLE_CHOICES]
+        for cb, k in ((self.pw_saver, "saver"), (self.pw_screen, "screen"), (self.pw_lock, "lock")):
+            cb.current(secs.index(cfg[k]) if cfg[k] in secs else 0)
+        self._idle_status()
+        self._pw_refresh()
+
+    def _idle_status(self):
+        tools = idle_tools()
+        missing = [t for t, ok in tools.items() if not ok]
+        if missing:
+            self.pw_idle_note.config(text="Needs " + ", ".join(missing) + " (not installed yet).", fg=C["amber"])
+            self.pw_install_btn.pack(fill="x", padx=10, pady=(0, 6))
+        else:
+            self.pw_install_btn.pack_forget()
+            on = any(idle_load().values())
+            self.pw_idle_note.config(text=("Working ✔" if idle_running() else "Saved, starts with the desktop")
+                                     if on else "Off: nothing happens when the Pi is left alone.",
+                                     fg=C["green"] if on else C["dim"])
+
+    def _pw_refresh(self):
+        def work():
+            a = run_helper("power-in", "status", timeout=10)[1].strip()
+            b = run_helper("power-daily", "status", timeout=10)[1].strip()
+            self.after(0, lambda: self._pw_shown(a, b))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pw_shown(self, timer, daily):
+        if timer and timer != "none" and " " in timer:
+            mode, at = timer.split(" ", 1)
+            self.pw_in_note.config(text=f"{'Restarting' if 'reboot' in mode else 'Shutting down'} at {at}.", fg=C["amber"])
+        else:
+            self.pw_in_note.config(text="No timer running.", fg=C["dim"])
+        parts = daily.split()
+        if parts and parts[0] in ("shutdown", "restart") and len(parts) >= 2:
+            self.pw_day_what.current(1 if parts[0] == "shutdown" else 2)
+            self.pw_day_at.delete(0, "end")
+            self.pw_day_at.insert(0, parts[1])
+            self.pw_wake_var.set(len(parts) > 2)
+            if len(parts) > 2:
+                self.pw_wake_at.delete(0, "end")
+                self.pw_wake_at.insert(0, parts[2])
+            self.pw_day_note.config(text=f"Every day at {parts[1]}: {'shut down' if parts[0] == 'shutdown' else 'restart'}"
+                                         + (f", start again at {parts[2]}" if len(parts) > 2 else "") + ".", fg=C["green"])
+        else:
+            self.pw_day_note.config(text="Nothing scheduled.", fg=C["dim"])
+
+    def act_idle_save(self):
+        secs = [s for _, s in IDLE_CHOICES]
+        cfg = {"saver": secs[self.pw_saver.current()], "screen": secs[self.pw_screen.current()],
+               "lock": secs[self.pw_lock.current()]}
+        missing = [t for t, ok in idle_tools().items() if not ok and (t != "swaylock" or cfg["lock"])
+                   and (t != "wlopm" or cfg["screen"])]
+        if any(cfg.values()) and missing:
+            messagebox.showinfo(APP_NAME, "First press “Install what's needed” (" + ", ".join(missing) + ").", parent=self)
+            return
+        if cfg["lock"] and not messagebox.askyesno(APP_NAME, "Lock the screen when the Pi is left alone?\n\nYou'll need "
+                                                             "your Pi password to unlock it. Do you know it?", parent=self):
+            return
+        ok, msg = idle_apply(cfg)
+        self.log(("🌙 " if ok else "✖ ") + "When idle: " + msg, ok=ok)
+        self.after(800, self._idle_status)
+
+    def act_idle_install(self):
+        if open_terminal("Install screen-off and lock tools",
+                         apt_install_script("swayidle, wlopm and swaylock", "swayidle wlopm swaylock").replace(
+                             "'swayidle wlopm swaylock'", "swayidle wlopm swaylock")):
+            self.log("⬇ Installing swayidle, wlopm and swaylock (see its window)")
+        self.after(30000, self._idle_status)
+
+    def act_lock_now(self):
+        if not shutil.which("swaylock"):
+            messagebox.showinfo(APP_NAME, "The screen lock (swaylock) isn't installed yet. Press “Install what's "
+                                          "needed” in the box on the left.", parent=self)
+            return
+        subprocess.Popen(["swaylock", "-f", "-c", LOCK_COLOR], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def act_power_in(self):
+        what = "restart" if self.pw_in_what.current() == 1 else "shutdown"
+        m = self.pw_in_min.get().strip()
+        if not m.isdigit() or not 1 <= int(m) <= 1440:
+            messagebox.showwarning(APP_NAME, "Enter the minutes as a number from 1 to 1440.", parent=self)
+            return
+        self.run_action(f"{'Restart' if what == 'restart' else 'Shut down'} in {m} min",
+                        lambda: run_helper("power-in", what, m), on_done=lambda rc: self._pw_refresh())
+
+    def act_power_daily(self):
+        i = self.pw_day_what.current()
+        if i == 0:
+            self.run_action("No daily shut-down or restart", lambda: run_helper("power-daily", "off"),
+                            on_done=lambda rc: self._pw_refresh())
+            return
+        at = self.pw_day_at.get().strip()
+        what = "shutdown" if i == 1 else "restart"
+        args = ["power-daily", what, at]
+        if what == "shutdown" and self.pw_wake_var.get() and self.pw_wake_ok:
+            args.append(self.pw_wake_at.get().strip())
+        self.run_action(f"Daily {what} at {at}", lambda: run_helper(*args), on_done=lambda rc: self._pw_refresh())
+
+    def act_wake_in(self):
+        m = self.pw_wake_in.get().strip()
+        if not m.isdigit() or int(m) < 2:
+            messagebox.showwarning(APP_NAME, "Enter at least 2 minutes.", parent=self)
+            return
+        self.run_action(f"Shut down and start again in {m} min", lambda: run_helper("wake-in", m, timeout=30),
+                        confirm=f"Shut the Pi down now?\n\nIt starts again by itself in {m} minutes. Save your work "
+                                "first — everything open is closed.")
 
     # ---------- Web servers
     def _build_sites(self, f):
@@ -5588,7 +5875,7 @@ class App(tk.Tk):
                                fg=C["green"] if n else C["fg"])
         for fn in (self._update_overview, self._update_network, self._update_tools, self._update_header,
                    self._update_ai, self._update_time, self._update_apps,
-                   self._update_settings):
+                   self._update_settings, self._update_power):
             try:
                 fn(sd)
             except Exception as e:  # noqa
