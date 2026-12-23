@@ -10,6 +10,9 @@ Tabs
   F3 Network    - link / RX / TX lights per interface, speeds, hotspot clients
   F4 Tools      - clean memory, Bluetooth rescue & pairing, hotspot + QR,
                   CPU mode (battery saver), overclock presets, NVMe SSD full speed, VNC, startup
+  F5 AI         - a small AI that runs on the Pi
+  F6 Web servers - every program serving a web page, turn on / off
+  F7 Time       - clock, time zone, internet time, time servers, real-time clock, taskbar clock layout
 
 Anything that needs root goes through /usr/local/bin/rpi400-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -549,6 +552,228 @@ def hotspot_clients(dev="wlan0"):
             clients.append(dict(mac=mac, ip=ip, name=leases.get(mac, ("", ""))[1],
                                 signal=None, rx=0, tx=0, secs=None))
     return clients
+
+
+# ---------------------------------------------------------------- time & taskbar clock
+CLOCK_PRESETS = (   # (what the taskbar shows, strftime format)
+    ("12:45 PM", "%-I:%M %p"),
+    ("12:45:30 PM", "%-I:%M:%S %p"),
+    ("12:45  (24-hour)", "%R"),
+    ("12:45:30  (24-hour)", "%T"),
+    ("Wed 12:45 PM", "%a %-I:%M %p"),
+    ("Wed Dec 23  12:45 PM", "%a %b %-d  %-I:%M %p"),
+    ("12/23/2026  12:45 PM", "%m/%d/%Y  %-I:%M %p"),
+    ("Wednesday, December 23  12:45 PM", "%A, %B %-d  %-I:%M %p"),
+)
+HOVER_PRESETS = (("Wednesday 12/23/26", "%A %x"), ("Wednesday, December 23, 2026", "%A, %B %-d, %Y"),
+                 ("12/23/2026  EST (UTC-0500)", "%m/%d/%Y  %Z (UTC%z)"))
+# Setting names the clock widget may use. The Raspberry Pi taskbar keeps them in its own plug-in, so the
+# Task Manager reads which of these that plug-in really uses (see taskbar_clock_keys) and only writes those.
+CLOCK_KEY_NAMES = {
+    "time": ("ClockFmt", "clock_format", "time_format", "TimeFmt", "clock_fmt", "time_fmt", "format"),
+    "hover": ("TooltipFmt", "tooltip_format", "date_format", "DateFmt", "tooltip_fmt", "date_fmt"),
+    "bold": ("BoldFont", "bold_font", "bold"),
+}
+LX_PANEL_FILES = ("~/.config/lxpanel-pi/panels/panel", "~/.config/lxpanel/LXDE-pi/panels/panel")
+
+
+def wf_panel_ini():
+    """The Raspberry Pi taskbar's settings file (wf-panel-pi; older versions used ~/.config/wf-panel-pi.ini)."""
+    new = os.path.expanduser("~/.config/wf-panel-pi/wf-panel-pi.ini")
+    old = os.path.expanduser("~/.config/wf-panel-pi.ini")
+    return old if os.path.exists(old) and not os.path.exists(new) else new
+
+
+def taskbar_kind():
+    """'wf' (Raspberry Pi taskbar on Wayland: labwc / Wayfire), 'lx' (older X11 desktop), or None."""
+    if shutil.which("wf-panel-pi") or run(["pgrep", "-x", "wf-panel-pi"], 2)[0] == 0:
+        return "wf"
+    if any(os.path.exists(os.path.expanduser(p)) for p in LX_PANEL_FILES) or shutil.which("lxpanel-pi"):
+        return "lx"
+    return None
+
+
+def taskbar_clock_keys():
+    """{'time': name, 'hover': name, 'bold': name} that the taskbar's clock plug-in really reads.
+    The names are compiled into the plug-in, so they're read from the plug-in's file."""
+    found = {}
+    libs = (glob.glob("/usr/lib/*/wf-panel-pi/libclock.so") + glob.glob("/usr/lib/wf-panel-pi/libclock.so")
+            + glob.glob("/usr/lib/*/wf-panel-pi/*clock*.so"))
+    words = set()
+    for lib in libs[:3]:
+        try:
+            with open(lib, "rb") as f:
+                data = f.read(8 * 1024 * 1024)
+            words |= {w.decode() for w in re.findall(rb"(?<![\x21-\x7e])([A-Za-z_][A-Za-z0-9_]{2,30})(?=\x00)", data)}
+        except OSError:
+            pass
+    for role, names in CLOCK_KEY_NAMES.items():
+        hit = next((n for n in names if n in words), None)
+        if hit:
+            found[role] = hit
+    return found, libs[:1]
+
+
+def ini_get(path, section, key):
+    sec = None
+    for line in read_file(path).splitlines():
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            sec = t[1:-1]
+        elif sec == section and "=" in t and not t.startswith(("#", ";")):
+            k, v = t.split("=", 1)
+            if k.strip() == key:
+                return v.strip()
+    return None
+
+
+def ini_set(path, section, values):
+    """Set keys in one [section] of an ini file, keeping everything else (comments included) as it was.
+    A value of None removes the key."""
+    lines = read_file(path).splitlines()
+    out, sec, done, i_end = [], None, set(), None
+    for line in lines:
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            if sec == section:
+                i_end = len(out)
+            sec = t[1:-1]
+            out.append(line)
+            continue
+        if sec == section and "=" in t and not t.startswith(("#", ";")):
+            k = t.split("=", 1)[0].strip()
+            if k in values:
+                if values[k] is not None and k not in done:
+                    out.append(f"{k}={values[k]}")
+                done.add(k)
+                continue
+        out.append(line)
+    if sec == section:
+        i_end = len(out)
+    add = [f"{k}={v}" for k, v in values.items() if k not in done and v is not None]
+    if add:
+        if i_end is None:
+            out += ([""] if out and out[-1].strip() else []) + [f"[{section}]"] + add
+        else:
+            while i_end > 0 and not out[i_end - 1].strip():
+                i_end -= 1
+            out[i_end:i_end] = add
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)   # the taskbar notices the change and redraws by itself
+
+
+def lx_panel_file():
+    for p in LX_PANEL_FILES:
+        p = os.path.expanduser(p)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def taskbar_clock_read():
+    """(kind, current time format, current hover format, bold or None, keys found, note)."""
+    kind = taskbar_kind()
+    if kind == "wf":
+        keys, libs = taskbar_clock_keys()
+        ini = wf_panel_ini()
+        get = lambda role: ini_get(ini, "clock", keys[role]) if role in keys else None  # noqa: E731
+        note = ("Raspberry Pi taskbar · settings: " + ", ".join(f"{r} = {k}" for r, k in keys.items())) if keys else \
+            ("Raspberry Pi taskbar, but its clock's setting names weren't found in "
+             f"{libs[0] if libs else 'its plug-in'}. Right-click the taskbar clock → Configure to change it there.")
+        bold = get("bold")
+        return kind, get("time"), get("hover"), (bold in ("true", "1")) if bold is not None else None, keys, note
+    if kind == "lx":
+        p = lx_panel_file()
+        txt = read_file(p) if p else ""
+        m = re.search(r"type=dclock.*?Config\s*\{(.*?)\}", txt, re.S)
+        blk = m.group(1) if m else ""
+        g = lambda k: (re.search(rf"^\s*{k}=(.*)$", blk, re.M) or [None, None])[1]  # noqa: E731
+        keys = {"time": "ClockFmt", "hover": "TooltipFmt", "bold": "BoldFont"}
+        return kind, g("ClockFmt"), g("TooltipFmt"), g("BoldFont") == "1", keys, "Older X11 taskbar (lxpanel)"
+    return None, None, None, None, {}, "No Raspberry Pi taskbar found on this desktop."
+
+
+def taskbar_clock_write(time_fmt, hover_fmt, bold=None):
+    """Change the taskbar clock. Returns (ok, message)."""
+    kind = taskbar_kind()
+    if kind == "wf":
+        keys, _ = taskbar_clock_keys()
+        if "time" not in keys:
+            return False, ("Couldn't find which setting the taskbar clock uses on this Pi. Right-click the clock "
+                           "on the taskbar → Configure to change it there.")
+        vals = {keys["time"]: time_fmt}
+        if "hover" in keys and hover_fmt is not None:
+            vals[keys["hover"]] = hover_fmt
+        if "bold" in keys and bold is not None:
+            vals[keys["bold"]] = "true" if bold else "false"
+        ini_set(wf_panel_ini(), "clock", vals)
+        return True, "Taskbar clock changed."
+    if kind == "lx":
+        p = lx_panel_file()
+        if not p:
+            src = "/etc/xdg/lxpanel-pi/panels/panel"
+            if not os.path.exists(src):
+                return False, "Couldn't find the taskbar's settings file."
+            p = os.path.expanduser(LX_PANEL_FILES[0])
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copy(src, p)
+        txt = read_file(p)
+        m = re.search(r"(type=dclock.*?Config\s*\{)(.*?)(\})", txt, re.S)
+        if not m:
+            return False, "The taskbar has no clock to change."
+        blk = m.group(2)
+        for k, v in (("ClockFmt", time_fmt), ("TooltipFmt", hover_fmt), ("BoldFont", None if bold is None else int(bold))):
+            if v is None:
+                continue
+            if re.search(rf"^\s*{k}=", blk, re.M):
+                blk = re.sub(rf"^(\s*){k}=.*$", lambda mm: f"{mm.group(1)}{k}={v}", blk, flags=re.M)
+            else:
+                blk = blk.rstrip() + f"\n    {k}={v}\n  "
+        with open(p, "w") as f:
+            f.write(txt[:m.start(2)] + blk + txt[m.end(2):])
+        for cmd in (["lxpanelctl-pi", "refresh"], ["lxpanelctl", "restart"]):
+            if shutil.which(cmd[0]):
+                run(cmd, 5)
+                break
+        return True, "Taskbar clock changed."
+    return False, "No Raspberry Pi taskbar found on this desktop."
+
+
+def strftime_safe(fmt, t=None):
+    try:
+        return time.strftime(fmt, time.localtime(t)) if fmt else ""
+    except (ValueError, TypeError):
+        return "(that format doesn't work)"
+
+
+def time_status():
+    """Everything the Time tab shows, gathered off the main thread."""
+    d = {}
+    rc, out = run(["timedatectl", "show"], 4)
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k] = v
+    _, out = run(["timedatectl", "show-timesync", "-p", "ServerName", "-p", "ServerAddress", "--value"], 4)
+    vals = [v for v in out.splitlines() if v.strip()]
+    d["server"] = vals[0] if vals else ""
+    d["auto_check"] = run(["systemctl", "is-enabled", "rpi400-clock.timer"], 3)[1].strip() == "enabled"
+    d["manual"] = os.path.exists("/etc/systemd/system/rpi400-clock.timer.manual")
+    custom = read_file("/etc/systemd/timesyncd.conf.d/rpi400-taskmgr.conf")
+    m = re.search(r"^NTP=(.*)$", custom, re.M)
+    d["ntp_custom"] = m.group(1).strip() if m else ""
+    rtc = "/sys/class/rtc/rtc0"
+    if os.path.exists(rtc):
+        d["rtc"] = f"{read_file(rtc + '/date').strip()} {read_file(rtc + '/time').strip()} UTC"
+    d["rtc_charge"] = "rpi400-taskmgr clock battery" in read_file(CFG_PATH)
+    if "zones" not in time_status.__dict__:
+        _, out = run(["timedatectl", "list-timezones"], 6)
+        time_status.zones = [z for z in out.splitlines() if z.strip()]
+    d["zones"] = time_status.zones
+    return d
 
 
 def fmt_dur(sec):
@@ -2421,7 +2646,7 @@ class App(tk.Tk):
         self._ai_models_seen = None
 
         self.status_var = tk.StringVar(
-            value="F1–F6 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
+            value="F1–F7 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
                   "Ctrl+H hotspot · Ctrl+U update · Ctrl+Q quit")
 
         self._build_header()
@@ -2436,7 +2661,8 @@ class App(tk.Tk):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         tabs = [("  Overview  ", self._build_overview), ("  Processes  ", self._build_processes),
-                ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites)]
+                ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
+                ("  Time  ", self._build_time)]
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
@@ -3250,7 +3476,7 @@ class App(tk.Tk):
 
     # ---------- keys
     def _bind_keys(self):
-        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6")):
+        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7")):
             self.bind_all(f"<{key}>", lambda e, i=i: self.nb.select(i))
             self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, i=i: self.nb.select(i))
         self.bind_all("<Control-m>", lambda e: self._not_typing(e) and self.act_clean_memory())
@@ -3296,6 +3522,292 @@ class App(tk.Tk):
         elif self._on_tab_idx() == 5:
             self._load_sites()
             self.site_tree.focus_set()
+
+    # ---------- Time
+    def _build_time(self, f):
+        grid = tk.Frame(f, bg=C["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=8)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="time")
+        self._time_data, self._time_busy, self._time_last = {}, False, 0.0
+
+        def box(title, r, c, **kw):
+            lf = panel(grid)
+            lf.grid(row=r, column=c, sticky="nsew", padx=(0, 6) if c < 2 else 0, pady=(0, 6), **kw)
+            heading(lf, title).pack(fill="x", padx=10, pady=(8, 4))
+            return lf
+
+        def note(parent, text, **kw):
+            lab = tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left",
+                           wraplength=330, anchor="w")
+            lab.pack(fill="x", padx=10, pady=kw.get("pady", (2, 6)))
+            return lab
+
+        # --- now
+        now = box("Now", 0, 0)
+        self.tm_big = tk.Label(now, text="--:--", bg=C["panel"], fg=C["fg"], font=(FAM, 30, "bold"), anchor="w")
+        self.tm_big.pack(fill="x", padx=10)
+        self.tm_date = tk.Label(now, text="", bg=C["panel"], fg=C["fg"], font=(FAM, 12), anchor="w")
+        self.tm_date.pack(fill="x", padx=10, pady=(0, 6))
+        kv = tk.Frame(now, bg=C["panel"])
+        kv.pack(fill="x")
+        self.tm_v = {}
+        for r, k in enumerate(("Time zone", "Internet time", "In sync", "Time server", "Automatic check",
+                               "Real-time clock", "Up since")):
+            self.tm_v[k] = kv_row(kv, r, k)
+            self.tm_v[k].config(wraplength=230, justify="left")
+        ttk.Button(now, text="🕒  Sync with the internet now", style="Accent.TButton",
+                   command=self.act_clock_fix).pack(fill="x", padx=10, pady=(8, 4))
+        note(now, "The Pi has no clock battery, so the Task Manager checks the time at start-up and every 15 "
+                  "minutes, and before every update or install.")
+
+        # --- time zone
+        tz = box("Time zone", 1, 0)
+        self.tz_var = tk.StringVar()
+        self.tz_box = ttk.Combobox(tz, textvariable=self.tz_var, height=20)
+        self.tz_box.pack(fill="x", padx=10)
+        self.tz_box.bind("<KeyRelease>", self._tz_filter)
+        self.tz_box.bind("<Return>", lambda e: self.act_tz_set())
+        qrow = tk.Frame(tz, bg=C["panel"])
+        qrow.pack(fill="x", padx=10, pady=(6, 0))
+        for z, label in (("America/Detroit", "Detroit"), ("America/New_York", "New York"),
+                         ("America/Chicago", "Chicago"), ("UTC", "UTC")):
+            self.link_label(qrow, label, lambda z=z: (self.tz_var.set(z), self.act_tz_set())).pack(side="left", padx=(0, 10))
+        ttk.Button(tz, text="Set time zone", command=self.act_tz_set).pack(fill="x", padx=10, pady=(8, 4))
+        note(tz, "Type part of a name (like Detroit or Tokyo) to narrow the list.")
+
+        # --- setting the time
+        st = box("Set the time", 0, 1)
+        self.tm_auto_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(st, text="Set the time automatically from the internet", variable=self.tm_auto_var,
+                        command=self.act_time_auto).pack(anchor="w", padx=10)
+        mrow = tk.Frame(st, bg=C["panel"])
+        mrow.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Label(mrow, text="Date", bg=C["panel"], fg=C["dim"], font=FONT_S).grid(row=0, column=0, sticky="w")
+        tk.Label(mrow, text="Time (24-hour)", bg=C["panel"], fg=C["dim"], font=FONT_S).grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.tm_date_e = ttk.Entry(mrow, width=12)
+        self.tm_date_e.grid(row=1, column=0, sticky="w")
+        self.tm_time_e = ttk.Entry(mrow, width=10)
+        self.tm_time_e.grid(row=1, column=1, sticky="w", padx=(8, 0))
+        ttk.Button(mrow, text="Now", width=5, command=self._tm_fill_now).grid(row=1, column=2, padx=(8, 0))
+        self.tm_set_btn = ttk.Button(st, text="Set this date and time", command=self.act_time_set)
+        self.tm_set_btn.pack(fill="x", padx=10, pady=(8, 4))
+        note(st, "Setting it by hand switches internet time off (or it would put the time straight back). "
+                 "Tick the box above to go back to internet time.")
+        self._tm_fill_now()
+
+        srv = box("Time servers", 1, 1)
+        self.ntp_var = tk.StringVar()
+        ttk.Entry(srv, textvariable=self.ntp_var).pack(fill="x", padx=10)
+        brow = tk.Frame(srv, bg=C["panel"])
+        brow.pack(fill="x", padx=10, pady=(6, 4))
+        ttk.Button(brow, text="Use these servers", command=self.act_ntp_set).pack(side="left", fill="x", expand=True)
+        ttk.Button(brow, text="Normal servers", command=lambda: self.act_ntp_set(default=True)).pack(side="left", padx=(6, 0))
+        note(srv, "Leave empty for the normal internet time servers. On a work network that blocks them, enter your "
+                  "work's time server (ask IT), e.g. time.mycompany.com. Several: separate with spaces.")
+
+        if IS_PI5 or os.path.exists("/sys/class/rtc/rtc0"):
+            rtc = box("Real-time clock (Pi 5 / 500)", 2, 1)
+            self.rtc_lbl = tk.Label(rtc, text="—", bg=C["panel"], fg=C["fg"], font=FONT, anchor="w")
+            self.rtc_lbl.pack(fill="x", padx=10)
+            ttk.Button(rtc, text="Save the Pi's time to the real-time clock", command=self.act_rtc_save).pack(
+                fill="x", padx=10, pady=(6, 4))
+            self.rtc_charge_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(rtc, text="Charge the clock battery", variable=self.rtc_charge_var,
+                            command=self.act_rtc_charge).pack(anchor="w", padx=10)
+            note(rtc, "The real-time clock keeps time while the Pi is off only with a battery on the BAT connector. "
+                      "Only tick charging for a RECHARGEABLE cell (ML-2020 / ML-2032), never a normal coin battery.")
+        else:
+            self.rtc_lbl = None
+
+        # --- taskbar clock
+        tb = box("Taskbar clock", 0, 2, rowspan=3)
+        self.tb_prev = tk.Label(tb, text="", bg=C["bg"], fg=C["fg"], font=(FAM, 14, "bold"), anchor="center",
+                                padx=8, pady=6)
+        self.tb_prev.pack(fill="x", padx=10, pady=(0, 2))
+        self.tb_hover_prev = tk.Label(tb, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="center")
+        self.tb_hover_prev.pack(fill="x", padx=10, pady=(0, 6))
+        self.tb_fmt = tk.StringVar(value="%-I:%M %p")
+        for label, fmt in CLOCK_PRESETS:
+            ttk.Radiobutton(tb, text=label, value=fmt, variable=self.tb_fmt, command=self._tb_preview).pack(
+                anchor="w", padx=10)
+        tk.Label(tb, text="Your own layout:", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0))
+        e = ttk.Entry(tb, textvariable=self.tb_fmt)
+        e.pack(fill="x", padx=10)
+        e.bind("<KeyRelease>", lambda ev: self._tb_preview())
+        tk.Label(tb, text="When you hover over the clock:", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(
+            anchor="w", padx=10, pady=(6, 0))
+        self.tb_hover = tk.StringVar(value="%A %x")
+        hb = ttk.Combobox(tb, textvariable=self.tb_hover, values=[f for _, f in HOVER_PRESETS])
+        hb.pack(fill="x", padx=10)
+        hb.bind("<KeyRelease>", lambda ev: self._tb_preview())
+        hb.bind("<<ComboboxSelected>>", lambda ev: self._tb_preview())
+        self.tb_bold = tk.BooleanVar(value=False)
+        self.tb_bold_cb = ttk.Checkbutton(tb, text="Bold", variable=self.tb_bold)
+        self.tb_bold_cb.pack(anchor="w", padx=10, pady=(4, 0))
+        row = tk.Frame(tb, bg=C["panel"])
+        row.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Button(row, text="Apply to the taskbar", style="Accent.TButton", command=self.act_tb_apply).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Default", command=self.act_tb_default).pack(side="left", padx=(6, 0))
+        self.tb_note = note(tb, "")
+        note(tb, "Codes: %-I hour (12) · %H hour (24) · %M minute · %S second · %p AM/PM · %a / %A weekday · "
+                 "%b / %B month · %-d day · %m month no. · %Y year · %Z time zone. Anything else is shown as typed.")
+        self._tb_loaded = False
+
+    def _tm_fill_now(self):
+        self.tm_date_e.delete(0, "end")
+        self.tm_date_e.insert(0, time.strftime("%Y-%m-%d"))
+        self.tm_time_e.delete(0, "end")
+        self.tm_time_e.insert(0, time.strftime("%H:%M:%S"))
+
+    def _tz_filter(self, e=None):
+        if e is not None and e.keysym in ("Return", "Up", "Down", "Escape"):
+            return
+        zones = self._time_data.get("zones") or []
+        q = self.tz_var.get().strip().lower().replace(" ", "_")
+        self.tz_box["values"] = [z for z in zones if q in z.lower()][:400] if q else zones
+
+    def _tb_preview(self):
+        self.tb_prev.config(text=strftime_safe(self.tb_fmt.get()) or " ")
+        hv = self.tb_hover.get()
+        self.tb_hover_prev.config(text=f"Hover: {strftime_safe(hv)}" if hv else "")
+
+    def _tb_load(self):
+        """Show what the taskbar clock is set to now."""
+        kind, tf, hf, bold, keys, note_txt = taskbar_clock_read()
+        if tf:
+            self.tb_fmt.set(tf)
+        if hf:
+            self.tb_hover.set(hf)
+        if bold is not None:
+            self.tb_bold.set(bold)
+        if "bold" not in keys:
+            self.tb_bold_cb.pack_forget()
+        self.tb_note.config(text=note_txt, fg=C["dim"] if keys else C["amber"])
+        self._tb_preview()
+
+    def _update_time(self, sd):
+        if self._on_tab_idx() != 6:
+            return
+        if not self._tb_loaded:
+            self._tb_loaded = True
+            self._tb_load()
+        t = time.time()
+        self.tm_big.config(text=time.strftime("%-I:%M:%S %p"))
+        self.tm_date.config(text=time.strftime("%A, %B %-d, %Y"))
+        self.tb_prev.config(text=strftime_safe(self.tb_fmt.get()) or " ")
+        if not self._time_busy and t - self._time_last > 5:
+            self._time_busy = True
+
+            def work():
+                try:
+                    d = time_status()
+                except Exception as ex:  # noqa
+                    d = {"error": str(ex)}
+                self.after(0, lambda: self._time_shown(d))
+            threading.Thread(target=work, daemon=True).start()
+
+    def _time_shown(self, d):
+        first = not self._time_data
+        self._time_busy, self._time_last, self._time_data = False, time.time(), d
+        zone = d.get("Timezone", "?")
+        self.tm_v["Time zone"].config(text=f"{zone}  ({time.strftime('%Z, UTC%z')})")
+        ntp = d.get("NTP") == "yes"
+        self.tm_v["Internet time"].config(text="On" if ntp else "Off (set by hand)", fg=C["green"] if ntp else C["amber"])
+        sync = d.get("NTPSynchronized") == "yes"
+        self.tm_v["In sync"].config(text="Yes ✔" if sync else ("Not yet" if ntp else "—"),
+                                    fg=C["green"] if sync else C["amber"] if ntp else C["dim"])
+        self.tm_v["Time server"].config(text=d.get("server") or ("—" if not ntp else "none reached (web check used)"))
+        self.tm_v["Automatic check"].config(text="Every 15 min ✔" if d.get("auto_check") else "Off",
+                                            fg=C["green"] if d.get("auto_check") else C["dim"])
+        self.tm_v["Real-time clock"].config(text=d.get("rtc") or "none on this Pi")
+        self.tm_v["Up since"].config(text=time.strftime("%b %-d, %-I:%M %p", time.localtime(psutil.boot_time())))
+        if self.rtc_lbl is not None:
+            self.rtc_lbl.config(text=f"Real-time clock: {d.get('rtc') or '—'}")
+            self.rtc_charge_var.set(bool(d.get("rtc_charge")))
+        self.tm_auto_var.set(ntp)
+        state = "disabled" if ntp else "normal"
+        for w in (self.tm_date_e, self.tm_time_e, self.tm_set_btn):
+            w.config(state=state)
+        if first:
+            if zone and zone != "?":
+                self.tz_var.set(zone)
+            self.tz_box["values"] = d.get("zones") or []
+            self.ntp_var.set(d.get("ntp_custom", ""))
+
+    def _time_refresh_soon(self):
+        self._time_last = 0.0
+
+    def act_tz_set(self):
+        z = self.tz_var.get().strip()
+        if z not in (self._time_data.get("zones") or [z]):
+            messagebox.showwarning(APP_NAME, f"“{z}” isn't a time zone. Pick one from the list.", parent=self)
+            return
+        self.run_action(f"Time zone → {z}", lambda: run_helper("time-tz", z), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_time_auto(self):
+        on = self.tm_auto_var.get()
+        if not on and not messagebox.askyesno(APP_NAME, "Switch internet time off?\n\nThe clock keeps running, but it "
+                                                        "won't be corrected any more. Downloads and updates fail if "
+                                                        "it drifts far off.", parent=self):
+            self.tm_auto_var.set(True)
+            return
+        self.run_action("Internet time " + ("on" if on else "off"),
+                        lambda: run_helper("time-auto", "on" if on else "off", timeout=60),
+                        on_done=lambda rc: self._time_refresh_soon())
+
+    def act_time_set(self):
+        when = f"{self.tm_date_e.get().strip()} {self.tm_time_e.get().strip()}"
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}(:\d{2})?", when):
+            messagebox.showwarning(APP_NAME, "Enter the date as YYYY-MM-DD and the time as HH:MM or HH:MM:SS "
+                                             "(24-hour, e.g. 15:30).", parent=self)
+            return
+        self.run_action(f"Set the clock to {when}", lambda: run_helper("time-set", when),
+                        confirm=f"Set the Pi's clock to {when}?\n\nInternet time is switched off so it doesn't put "
+                                "the time straight back.", on_done=lambda rc: self._time_refresh_soon())
+
+    def act_ntp_set(self, default=False):
+        servers = "default" if default else (self.ntp_var.get().strip() or "default")
+        if default:
+            self.ntp_var.set("")
+        self.run_action("Time servers → " + ("normal" if servers == "default" else servers),
+                        lambda: run_helper("time-ntp", servers), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_rtc_save(self):
+        self.run_action("Save the time to the real-time clock", lambda: run_helper("rtc-save"),
+                        on_done=lambda rc: self._time_refresh_soon())
+
+    def act_rtc_charge(self):
+        on = self.rtc_charge_var.get()
+        if on and not messagebox.askyesno(APP_NAME, "Only for a RECHARGEABLE clock battery (ML-2020 or ML-2032).\n\n"
+                                                    "Charging a normal (non-rechargeable) coin battery can make it "
+                                                    "leak or swell. Is your battery rechargeable?", parent=self):
+            self.rtc_charge_var.set(False)
+            return
+        self.run_action("Clock battery charging " + ("on" if on else "off"),
+                        lambda: run_helper("rtc-charge", "on" if on else "off"), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_tb_apply(self):
+        fmt, hv = self.tb_fmt.get().strip(), self.tb_hover.get().strip()
+        if not fmt:
+            messagebox.showwarning(APP_NAME, "Pick a layout or type one first.", parent=self)
+            return
+        bold = self.tb_bold.get() if self.tb_bold_cb.winfo_ismapped() else None
+        try:
+            ok, msg = taskbar_clock_write(fmt, hv or None, bold)
+        except OSError as ex:
+            ok, msg = False, f"Couldn't save the taskbar settings: {ex}"
+        self.log(("🕒 " if ok else "✖ ") + msg + (f"  ({strftime_safe(fmt)})" if ok else ""), ok=ok)
+        self.tb_note.config(text=msg + (" It updates within a few seconds." if ok else ""),
+                            fg=C["green"] if ok else C["amber"])
+
+    def act_tb_default(self):
+        self.tb_fmt.set("%R")
+        self.tb_hover.set("%A %x")
+        self.tb_bold.set(False)
+        self._tb_preview()
+        self.act_tb_apply()
 
     # ---------- Web servers
     def _build_sites(self, f):
@@ -4099,7 +4611,7 @@ class App(tk.Tk):
         self.hdr_people.config(text=f"👥 {n} on hotspot" if sd.get("ap_on") else "👥 hotspot off",
                                fg=C["green"] if n else C["fg"])
         for fn in (self._update_overview, self._update_network, self._update_tools, self._update_header,
-                   self._update_ai):
+                   self._update_ai, self._update_time):
             try:
                 fn(sd)
             except Exception as e:  # noqa

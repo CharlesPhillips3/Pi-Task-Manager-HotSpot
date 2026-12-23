@@ -12,7 +12,7 @@ rm -f /etc/systemd/system/rpi400-web.service /usr/local/bin/rpi400-web
 rm -f "$USER_HOME/.config/rpi400-taskmgr/web-password.json"
 rm -f /etc/NetworkManager/dispatcher.d/90-rpi400-led /etc/rpi400-taskmgr.conf
 systemctl disable --now rpi400-clock.timer 2>/dev/null
-rm -f /etc/systemd/system/rpi400-clock.timer /etc/systemd/system/rpi400-clock.service
+rm -f /etc/systemd/system/rpi400-clock.timer /etc/systemd/system/rpi400-clock.service /etc/systemd/system/rpi400-clock.timer.manual
 systemctl disable --now rpi400-cpumode.service 2>/dev/null
 rm -f /etc/systemd/system/rpi400-cpumode.service
 systemctl disable --now rpi400-nvme-check.service 2>/dev/null   # only there while an NVMe full-speed test is pending

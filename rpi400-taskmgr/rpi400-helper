@@ -779,6 +779,61 @@ clock-auto)   # clock-auto on|off|status — keep the clock right automatically 
     *) echo "usage: rpi400-helper clock-auto on|off|status"; exit 2 ;;
     esac
     ;;
+time-tz)   # time-tz ZONE — set the time zone (e.g. America/Detroit)
+    z="${2:-}"
+    timedatectl list-timezones 2>/dev/null | grep -qxF "$z" || { echo "Unknown time zone: $z"; exit 2; }
+    timedatectl set-timezone "$z" && echo "Time zone set to $z. It's now $(date '+%I:%M %p %Z')."
+    ;;
+time-set)   # time-set "YYYY-MM-DD HH:MM[:SS]" — set the clock by hand (turns internet time off, or it would undo this)
+    t="${2:-}"
+    [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{1,2}:[0-9]{2}(:[0-9]{2})?$ ]] || { echo "Use the form YYYY-MM-DD HH:MM"; exit 2; }
+    date -d "$t" >/dev/null 2>&1 || { echo "That isn't a real date and time: $t"; exit 2; }
+    timedatectl set-ntp false >/dev/null 2>&1
+    systemctl disable --now rpi400-clock.timer >/dev/null 2>&1
+    touch "$CLOCK_TIMER.manual"   # remembered, so updating the Task Manager doesn't switch internet time back on
+    date -s "$t" >/dev/null || { echo "Couldn't set the clock"; exit 1; }
+    hwclock -w >/dev/null 2>&1; command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
+    echo "Clock set to $(date '+%A %B %d, %Y %I:%M:%S %p'). Internet time is off until you switch it back on."
+    ;;
+time-auto)   # time-auto on|off|status — internet time (time servers + the Task Manager's own check)
+    case "${2:-status}" in
+    on) rm -f "$CLOCK_TIMER.manual"; timedatectl set-ntp true >/dev/null 2>&1; clock_auto_on; clock_fix quiet
+        echo "Internet time is on: $(date '+%A %B %d, %Y %I:%M %p')" ;;
+    off) timedatectl set-ntp false >/dev/null 2>&1; systemctl disable --now rpi400-clock.timer >/dev/null 2>&1
+         touch "$CLOCK_TIMER.manual"
+         echo "Internet time is off. The clock keeps running; set it by hand if it drifts." ;;
+    status) [ "$(timedatectl show -p NTP --value 2>/dev/null)" = yes ] && echo on || echo off ;;
+    *) echo "usage: rpi400-helper time-auto on|off|status"; exit 2 ;;
+    esac
+    ;;
+time-ntp)   # time-ntp "server1 server2" | default — which time servers to use (e.g. a work time server)
+    d=/etc/systemd/timesyncd.conf.d; f="$d/rpi400-taskmgr.conf"
+    if [ "${2:-default}" = default ]; then
+        rm -f "$f"; echo "Using the normal time servers."
+    else
+        list="$2"
+        LC_ALL=C grep -qE '^[A-Za-z0-9.: -]{1,300}$' <<<"$list" || { echo "Server names can only use letters, numbers, dots, colons and spaces"; exit 2; }
+        mkdir -p "$d"; printf '[Time]\nNTP=%s\n' "$list" > "$f"; echo "Time servers: $list"
+    fi
+    systemctl restart systemd-timesyncd >/dev/null 2>&1
+    ;;
+rtc-save)   # rtc-save — copy the Pi's time into its real-time clock (Pi 5 / 500 / CM5)
+    [ -e /dev/rtc0 ] || { echo "This Pi has no real-time clock."; exit 1; }
+    hwclock -w && echo "Saved $(date '+%b %d, %Y %I:%M:%S %p') to the real-time clock."
+    ;;
+rtc-charge)   # rtc-charge on|off|status — charge the clock battery (only for a RECHARGEABLE ML-2020/ML-2032 cell)
+    RTC_BEGIN="# >>> rpi400-taskmgr clock battery >>>"; RTC_END="# <<< rpi400-taskmgr clock battery <<<"
+    is_pi5 || { echo "Only Pi 5-class boards have a clock battery connector."; exit 1; }
+    case "${2:-status}" in
+    on) cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${RTC_BEGIN}\$/,/^${RTC_END}\$/d" "$CFG"
+        printf '%s\n[all]\ndtparam=rtc_bbat_vchg=3000000\n%s\n' "$RTC_BEGIN" "$RTC_END" >> "$CFG"
+        echo "Clock battery charging on (3.0 V). Reboot to apply. Only use this with a rechargeable cell." ;;
+    off) cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${RTC_BEGIN}\$/,/^${RTC_END}\$/d" "$CFG"
+         echo "Clock battery charging off. Reboot to apply." ;;
+    status) grep -qxF "$RTC_BEGIN" "$CFG" && echo on || echo off ;;
+    *) echo "usage: rpi400-helper rtc-charge on|off|status"; exit 2 ;;
+    esac
+    ;;
 gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     case "${2:-status}" in
     on)
@@ -993,7 +1048,8 @@ update)   # update start | run USER | status — update everything on the Pi
             finish failed "No internet, so nothing was updated. Connect the Pi to a network with internet (not its own hotspot) and try again."
         fi
         echo "-- Checking the Pi's date and time"
-        clock_fix
+        if [ -f "$CLOCK_TIMER.manual" ]; then echo "   Internet time is off (the time was set by hand), so it's left alone"
+        else clock_fix; fi
         export DEBIAN_FRONTEND=noninteractive
         APT=(apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
@@ -1534,7 +1590,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

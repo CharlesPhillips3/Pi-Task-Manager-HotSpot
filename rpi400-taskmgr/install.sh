@@ -40,7 +40,11 @@ warn() { echo "   ! $*"; }
 echo "Installing RPi400 Task Manager for user: $USER_NAME"
 
 step "Checking the Pi's date and time (a wrong date makes downloads fail)"
-bash "$HERE/rpi400-helper" clock-fix || warn "Couldn't check the clock (no internet?) — continuing"
+if [ "$(timedatectl show -p NTP --value 2>/dev/null)" = no ] && [ -f /etc/systemd/system/rpi400-clock.timer.manual ]; then
+    echo "   Internet time is switched off on this Pi (the time was set by hand), so the clock is left alone"
+else
+    bash "$HERE/rpi400-helper" clock-fix || warn "Couldn't check the clock (no internet?) — continuing"
+fi
 
 step "Installing packages"
 apt-get update -qq || warn "apt update failed (offline?) — continuing"
@@ -77,7 +81,7 @@ chmod 755 /usr/local/bin/rpi400-web
 
 step "Keeping the date and time right"
 # A Pi has no clock battery: a wrong date makes apt, GitHub and every https download fail.
-/usr/local/bin/rpi400-helper clock-auto on
+[ -f /etc/systemd/system/rpi400-clock.timer.manual ] || /usr/local/bin/rpi400-helper clock-auto on
 
 step "Letting the app run its root helper without a password prompt"
 TMP_SUDO="$(mktemp)"
