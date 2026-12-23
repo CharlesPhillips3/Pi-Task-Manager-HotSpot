@@ -3529,7 +3529,7 @@ class BanditGame(GameWindow):
         self.pos = [random.randrange(len(s)) for s in self.strips]   # which strip position is on the line
         self.anim = None
         self.coins, self.bet, self.msg, self.win = 100, 1, "Pull the lever!", 0
-        self.flash = 0
+        self.flash, self.added, self.added_t = 0, 0.0, 0
         try:   # the progressive jackpot carries on between games
             with open(self.JACKPOT_FILE) as f:
                 self.jackpot = max(self.JACKPOT_SEED, float(json.load(f).get("jackpot", self.JACKPOT_SEED)))
@@ -3581,7 +3581,9 @@ class BanditGame(GameWindow):
             return
         self.bet = min(self.bet, self.coins)
         self.coins -= self.bet
-        self.jackpot += self.bet * self.JACKPOT_SHARE   # part of every bet goes into the progressive jackpot
+        self.added = self.bet * self.JACKPOT_SHARE      # part of every bet goes into the progressive jackpot
+        self.jackpot += self.added
+        self.added_t = 45                                # show "+0.05" next to the meter for a moment
         self.win, self.msg = 0, ""
         final = [self.rnd.choices(range(len(self.SYMS)), weights=[w for _, _, w in self.SYMS])[0] for _ in range(3)]
         self.anim = []
@@ -3601,6 +3603,8 @@ class BanditGame(GameWindow):
     def step(self):
         if self.flash:
             self.flash -= 1
+        if self.added_t:
+            self.added_t -= 1
         if self.spring and not self.grab:   # the arm springs back up
             self.knob = max(self.LEVER_TOP, self.knob - 18)
             if self.knob == self.LEVER_TOP:
@@ -3755,9 +3759,11 @@ class BanditGame(GameWindow):
         # the progressive jackpot meter: blinks after a jackpot win
         on = not self.flash or (self.flash // 4) % 2 == 0
         cv.create_rectangle(x1 - 214, y0 - 40, x1 - 4, y0 - 8, fill="#000000", outline="#ffd54f" if on else "#ff5252", width=2)
-        cv.create_text(x1 - 166, y0 - 24, text="JACKPOT", fill="#ff8a65" if on else "#000000", font=(FAM, 9, "bold"))
-        cv.create_text(x1 - 60, y0 - 24, text=f"{int(self.jackpot):,}", fill="#ff1744" if on else "#ffd54f",
-                       font=("DejaVu Sans Mono", 17, "bold"))
+        cv.create_text(x1 - 178, y0 - 24, text="JACKPOT", fill="#ff8a65" if on else "#000000", font=(FAM, 8, "bold"))
+        cv.create_text(x1 - 72, y0 - 24, text=f"{self.jackpot:,.2f}", fill="#ff1744" if on else "#ffd54f",
+                       font=("DejaVu Sans Mono", 16, "bold"))   # with cents, so it visibly grows on every spin
+        if self.added_t and not self.flash:
+            cv.create_text(x1 - 30, y0 - 50, text=f"+{self.added:.2f}", fill="#69f0ae", font=(FAM, 9, "bold"))
         cv.create_line(x0, y0 + row_h * 1.5, x1, y0 + row_h * 1.5, fill="#e53935", width=2, dash=(6, 4))   # the pay line
         # the lever
         lx = self.LEVER_X
