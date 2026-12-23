@@ -3500,13 +3500,15 @@ class BricksGame(GameWindow):
 class BanditGame(GameWindow):
     """Lucky Bandit: a one-armed bandit slot machine played with pretend coins (no real money).
     Pull the lever down with the mouse (or press Space) to spin."""
-    TITLE, HELP, TICK = "Lucky Bandit", "Pull the lever with the mouse, or Space · ↑ ↓ / W S or the − + buttons change the bet", 30
+    TITLE, HELP, TICK = "Lucky Bandit", "Pull the lever with the mouse, or Space · ↑ ↓ / W S or − + change the bet · 777 = jackpot", 30
     W, H = 600, 420
     # (symbol, pays bet × this for three in a row, how often it comes up)
     # Like a real one: only cherries pay without three in a row. Works out to about 96% paid back, a win 1 spin in 3.
     SYMS = (("cherry", 30, 10), ("lemon", 10, 26), ("bell", 15, 22), ("bar", 20, 18), ("star", 40, 12),
             ("diamond", 80, 8), ("seven", 200, 4))
     BOX = (40, 70, 470, 290)          # the reel window
+    JACKPOT_FILE = os.path.expanduser("~/.config/rpi500-taskmgr/lucky-bandit.json")
+    JACKPOT_SEED, JACKPOT_SHARE, MAX_BET = 2000, 0.05, 10   # starts at 2,000 and grows by 5% of every bet
     LEVER_X, LEVER_TOP, LEVER_BOT = 530, 80, 260
 
     def __init__(self, app):
@@ -3527,6 +3529,12 @@ class BanditGame(GameWindow):
         self.pos = [random.randrange(len(s)) for s in self.strips]   # which strip position is on the line
         self.anim = None
         self.coins, self.bet, self.msg, self.win = 100, 1, "Pull the lever!", 0
+        self.flash = 0
+        try:   # the progressive jackpot carries on between games
+            with open(self.JACKPOT_FILE) as f:
+                self.jackpot = max(self.JACKPOT_SEED, float(json.load(f).get("jackpot", self.JACKPOT_SEED)))
+        except (OSError, ValueError, AttributeError):
+            self.jackpot = float(self.JACKPOT_SEED)
         self.knob, self.grab, self.spring = self.LEVER_TOP, False, False
         self.score = self.coins
 
@@ -3573,6 +3581,7 @@ class BanditGame(GameWindow):
             return
         self.bet = min(self.bet, self.coins)
         self.coins -= self.bet
+        self.jackpot += self.bet * self.JACKPOT_SHARE   # part of every bet goes into the progressive jackpot
         self.win, self.msg = 0, ""
         final = [self.rnd.choices(range(len(self.SYMS)), weights=[w for _, _, w in self.SYMS])[0] for _ in range(3)]
         self.anim = []
@@ -3590,6 +3599,8 @@ class BanditGame(GameWindow):
         return f"    Coins {self.coins}    Bet {self.bet}"
 
     def step(self):
+        if self.flash:
+            self.flash -= 1
         if self.spring and not self.grab:   # the arm springs back up
             self.knob = max(self.LEVER_TOP, self.knob - 18)
             if self.knob == self.LEVER_TOP:
@@ -3611,10 +3622,14 @@ class BanditGame(GameWindow):
 
     def _pay(self):
         a, b, c = self.final
-        if a == b == c:
+        if a == b == c == 6:   # three sevens: the progressive jackpot (all of it at the top bet, a share below)
+            self.win = max(self.bet * self.SYMS[6][1], int(self.jackpot * self.bet / self.MAX_BET))
+            self.msg = f"PROGRESSIVE JACKPOT!  +{self.win:,}"
+            self.jackpot = float(self.JACKPOT_SEED)
+            self.flash = 60
+        elif a == b == c:
             self.win = self.bet * self.SYMS[a][1]
-            self.msg = f"JACKPOT!  Three {self.SYMS[a][0].upper()}S  +{self.win}" if a == 6 else \
-                f"Three {self.SYMS[a][0]}s!  +{self.win}"
+            self.msg = f"Three {self.SYMS[a][0]}s!  +{self.win}"
         elif self.final.count(0) == 2:
             self.win, self.msg = self.bet * 4, f"Two cherries!  +{self.bet * 4}"
         elif 0 in self.final:
@@ -3623,41 +3638,94 @@ class BanditGame(GameWindow):
             self.msg = "No luck — pull again"
         self.coins += self.win
         self.score = max(self.score, self.coins)
+        try:
+            os.makedirs(os.path.dirname(self.JACKPOT_FILE), exist_ok=True)
+            with open(self.JACKPOT_FILE, "w") as f:
+                json.dump({"jackpot": round(self.jackpot, 2)}, f)
+        except OSError:
+            pass
         if self.coins <= 0:
             self.over = True
 
     # --- drawing
     def sym(self, kind, x, y, s=34):
+        """Draw one reel symbol centred on (x, y), built from layered shapes (shadow, body, shading, shine)."""
+        import math
         cv = self.cv
         if kind == "cherry":
-            cv.create_line(x - 10, y + 4, x + 2, y - s * 0.55, fill="#2e7d32", width=3)
-            cv.create_line(x + 12, y + 6, x + 2, y - s * 0.55, fill="#2e7d32", width=3)
-            cv.create_oval(x - 22, y - 2, x - 2, y + 18, fill="#d32f2f", outline="#7f0000", width=2)
-            cv.create_oval(x + 2, y, x + 22, y + 20, fill="#e53935", outline="#7f0000", width=2)
+            cv.create_line(x - 9, y + 2, x - 1, y - 14, x + 4, y - 24, fill="#33691e", width=3, smooth=True)
+            cv.create_line(x + 11, y + 4, x + 8, y - 12, x + 4, y - 24, fill="#33691e", width=3, smooth=True)
+            cv.create_polygon(x + 4, y - 24, x + 14, y - 30, x + 26, y - 26, x + 16, y - 20, fill="#7cb342",
+                              outline="#33691e", width=1, smooth=True)   # leaf
+            for cx, cy, r in ((x - 11, y + 10, 12), (x + 11, y + 12, 12)):
+                cv.create_oval(cx - r + 2, cy - r + 3, cx + r + 2, cy + r + 3, fill="#5d0f0f", width=0)   # shadow
+                cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#c62828", outline="#7f0000", width=2)
+                cv.create_oval(cx - r + 3, cy - r + 3, cx + r - 5, cy + r - 6, fill="#e53935", width=0)
+                cv.create_oval(cx - 6, cy - 7, cx - 1, cy - 2, fill="#ffcdd2", width=0)              # shine
         elif kind == "lemon":
-            cv.create_oval(x - s * 0.7, y - s * 0.45, x + s * 0.7, y + s * 0.45, fill="#fdd835", outline="#f9a825", width=2)
+            pts = (x - 30, y, x - 22, y - 16, x, y - 21, x + 22, y - 16, x + 30, y, x + 22, y + 16, x, y + 21,
+                   x - 22, y + 16)
+            cv.create_polygon([v + (3 if i % 2 == 0 else 4) for i, v in enumerate(pts)], fill="#8d6e00", width=0,
+                              smooth=True)
+            cv.create_polygon(pts, fill="#fbc02d", outline="#f57f17", width=2, smooth=True)
+            cv.create_polygon(x - 22, y - 2, x - 14, y - 13, x + 4, y - 16, x + 18, y - 10, x + 6, y - 4, x - 10, y + 2,
+                              fill="#fff176", width=0, smooth=True)
+            cv.create_oval(x - 14, y - 12, x - 6, y - 7, fill="#fffde7", width=0)
+            for dx, dy in ((8, 6), (-4, 9), (16, 2), (2, 12)):
+                cv.create_oval(x + dx - 1, y + dy - 1, x + dx + 1, y + dy + 1, fill="#f9a825", width=0)
+            cv.create_polygon(x + 28, y - 3, x + 34, y, x + 28, y + 3, fill="#f57f17", width=0)   # tip
         elif kind == "bell":
-            cv.create_polygon(x - 6, y - 22, x + 6, y - 22, x + 14, y - 6, x + 18, y + 12, x - 18, y + 12, x - 14, y - 6,
-                              fill="#ffb300", outline="#e65100", width=2, smooth=True)
-            cv.create_rectangle(x - 22, y + 10, x + 22, y + 16, fill="#ffa000", outline="#e65100")
-            cv.create_oval(x - 5, y + 14, x + 5, y + 24, fill="#6d4c41", width=0)
+            body = (x - 5, y - 22, x + 5, y - 22, x + 11, y - 15, x + 14, y - 2, x + 17, y + 10, x + 23, y + 14,
+                    x - 23, y + 14, x - 17, y + 10, x - 14, y - 2, x - 11, y - 15)
+            cv.create_polygon([v + 3 for v in body], fill="#6d4c00", width=0, smooth=True)
+            cv.create_oval(x - 4, y - 29, x + 4, y - 21, outline="#e65100", width=3)                 # loop
+            cv.create_polygon(body, fill="#ffa000", outline="#e65100", width=2, smooth=True)
+            cv.create_polygon(x - 6, y - 18, x - 2, y - 18, x - 5, y + 8, x - 11, y + 8, fill="#ffe082", width=0,
+                              smooth=True)                                                        # shine
+            cv.create_rectangle(x - 24, y + 12, x + 24, y + 18, fill="#ff8f00", outline="#e65100", width=2)
+            cv.create_oval(x - 6, y + 15, x + 6, y + 27, fill="#5d4037", outline="#3e2723", width=1)  # clapper
         elif kind == "bar":
-            cv.create_rectangle(x - 30, y - 14, x + 30, y + 14, fill="#212121", outline="#9e9e9e", width=2)
-            cv.create_text(x, y, text="BAR", fill="#ffffff", font=(FAM, 15, "bold"))
+            cv.create_rectangle(x - 31, y - 13, x + 35, y + 19, fill="#000000", width=0)            # shadow
+            cv.create_rectangle(x - 34, y - 16, x + 32, y + 16, fill="#ffca28", outline="#8d6e00", width=2)
+            cv.create_rectangle(x - 30, y - 12, x + 28, y + 12, fill="#212121", width=0)
+            cv.create_rectangle(x - 30, y - 12, x + 28, y - 3, fill="#424242", width=0)              # top shading
+            cv.create_text(x, y + 1, text="BAR", fill="#8d6e00", font=(FAM, 16, "bold"))
+            cv.create_text(x - 1, y, text="BAR", fill="#ffffff", font=(FAM, 16, "bold"))
         elif kind == "star":
-            import math
-            pts = []
-            for k in range(10):
-                r = 26 if k % 2 == 0 else 11
-                ang = -math.pi / 2 + k * math.pi / 5
-                pts += [x + r * math.cos(ang), y + r * math.sin(ang)]
-            cv.create_polygon(pts, fill="#ffeb3b", outline="#f57f17", width=2)
+            def star(r_out, r_in, dx=0, dy=0):
+                p = []
+                for k in range(10):
+                    r = r_out if k % 2 == 0 else r_in
+                    a = -math.pi / 2 + k * math.pi / 5
+                    p += [x + dx + r * math.cos(a), y + dy + r * math.sin(a)]
+                return p
+            cv.create_polygon(star(28, 12, 3, 3), fill="#8d6e00", width=0)
+            cv.create_polygon(star(28, 12), fill="#fbc02d", outline="#e65100", width=2, joinstyle="round")
+            cv.create_polygon(star(18, 8), fill="#ffeb3b", width=0)
+            cv.create_polygon(star(9, 4, -3, -4), fill="#fffde7", width=0)
+            cv.create_line(x + 14, y - 22, x + 14, y - 12, fill="#ffffff", width=2)                 # glint
+            cv.create_line(x + 9, y - 17, x + 19, y - 17, fill="#ffffff", width=2)
         elif kind == "diamond":
-            cv.create_polygon(x, y - 26, x + 22, y - 4, x, y + 26, x - 22, y - 4, fill="#4dd0e1", outline="#006064", width=2)
-            cv.create_line(x - 22, y - 4, x + 22, y - 4, fill="#006064")
+            top, mid, bot, w, n = y - 22, y - 8, y + 26, 26, 14
+            cv.create_polygon(x - w + 3, mid + 3, x - n + 3, top + 3, x + n + 3, top + 3, x + w + 3, mid + 3, x + 3,
+                              bot + 3, fill="#004d56", width=0)                                    # shadow
+            cv.create_polygon(x - w, mid, x - n, top, x + n, top, x + w, mid, x, bot, fill="#26c6da", outline="#006064",
+                              width=2)
+            cv.create_polygon(x - n, top, x, mid, x - w, mid, fill="#80deea", width=0)               # facets
+            cv.create_polygon(x - n, top, x + n, top, x, mid, fill="#b2ebf2", width=0)
+            cv.create_polygon(x + n, top, x + w, mid, x, mid, fill="#4dd0e1", width=0)
+            cv.create_polygon(x - w, mid, x, mid, x, bot, fill="#00acc1", width=0)
+            cv.create_polygon(x, mid, x + w, mid, x, bot, fill="#00838f", width=0)
+            cv.create_line(x - w, mid, x - n, top, x + n, top, x + w, mid, x, bot, x - w, mid, fill="#006064", width=2)
+            cv.create_line(x - 7, top + 4, x - 3, top + 4, fill="#ffffff", width=2)                 # sparkle
+            cv.create_line(x - 5, top + 2, x - 5, top + 6, fill="#ffffff", width=2)
         else:   # seven
-            cv.create_text(x + 2, y + 2, text="7", fill="#5d0000", font=(FAM, 40, "bold"))
-            cv.create_text(x, y, text="7", fill="#e53935", font=(FAM, 40, "bold"))
+            f = (FAM, 42, "bold")
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, 2), (2, -2), (-2, 2)):
+                cv.create_text(x + dx, y + dy, text="7", fill="#ffb300", font=f)                     # gold outline
+            cv.create_text(x + 4, y + 4, text="7", fill="#3e0000", font=f)
+            cv.create_text(x, y, text="7", fill="#d50000", font=f)
+            cv.create_text(x - 1, y - 2, text="7", fill="#ff5252", font=(FAM, 40, "bold"))
 
     def draw(self):
         cv, (x0, y0, x1, y1) = self.cv, self.BOX
@@ -3683,7 +3751,13 @@ class BanditGame(GameWindow):
         cv.create_rectangle(x0, y0, x1, y1, outline="#333333", width=2)
         for i in (1, 2):
             cv.create_line(x0 + rw * i, y0, x0 + rw * i, y1, fill="#9e9e9e", width=2)
-        cv.create_text((x0 + x1) / 2, y0 - 24, text="★  LUCKY BANDIT  ★", fill="#ffd54f", font=(FAM, 16, "bold"))
+        cv.create_text(x0 + 92, y0 - 24, text="★ LUCKY BANDIT ★", fill="#ffd54f", font=(FAM, 14, "bold"))
+        # the progressive jackpot meter: blinks after a jackpot win
+        on = not self.flash or (self.flash // 4) % 2 == 0
+        cv.create_rectangle(x1 - 214, y0 - 40, x1 - 4, y0 - 8, fill="#000000", outline="#ffd54f" if on else "#ff5252", width=2)
+        cv.create_text(x1 - 166, y0 - 24, text="JACKPOT", fill="#ff8a65" if on else "#000000", font=(FAM, 9, "bold"))
+        cv.create_text(x1 - 60, y0 - 24, text=f"{int(self.jackpot):,}", fill="#ff1744" if on else "#ffd54f",
+                       font=("DejaVu Sans Mono", 17, "bold"))
         cv.create_line(x0, y0 + row_h * 1.5, x1, y0 + row_h * 1.5, fill="#e53935", width=2, dash=(6, 4))   # the pay line
         # the lever
         lx = self.LEVER_X
@@ -3701,9 +3775,10 @@ class BanditGame(GameWindow):
             cv.create_text(bx, 356, text=label, fill="#ffffff", font=(FAM, 16, "bold"))
         cv.create_text(120, 356, text=str(self.bet), fill="#ffffff", font=(FAM, 14, "bold"))
         cv.create_text(120, 386, text="bet", fill="#bbbbbb", font=FONT_S)
-        cv.create_text(385, 352, text="3 in a row pays bet ×  seven 200 · diamond 80 · star 40",
-                       fill="#bbbbbb", font=FONT_S)
-        cv.create_text(385, 370, text="cherry 30 · BAR 20 · bell 15 · lemon 10", fill="#bbbbbb", font=FONT_S)
+        cv.create_text(385, 352, text="777 wins the JACKPOT (all of it at bet 10) · diamond 80 · star 40",
+                       fill="#ffcc80", font=FONT_S)
+        cv.create_text(385, 370, text="3 in a row pays bet ×  cherry 30 · BAR 20 · bell 15 · lemon 10", fill="#bbbbbb",
+                       font=FONT_S)
         cv.create_text(385, 388, text="2 cherries ×4 · 1 cherry: bet back · pretend coins only", fill="#888888",
                        font=FONT_S)
 
