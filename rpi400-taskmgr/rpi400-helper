@@ -874,6 +874,23 @@ wifi-builtin)   # wifi-builtin off [keep] | on | status — the built-in Wi-Fi o
     *) echo "usage: rpi400-helper wifi-builtin off [keep] | on | status"; exit 2 ;;
     esac
     ;;
+screen-blank)   # screen-blank on|off|status — turn the screen off after a while with nothing happening
+    command -v raspi-config >/dev/null || { echo "raspi-config isn't installed"; exit 1; }
+    case "${2:-status}" in
+    on) raspi-config nonint do_blanking 0 && echo "Screen blanking on (takes effect after a restart)." ;;
+    off) raspi-config nonint do_blanking 1 && echo "Screen blanking off: the screen stays on (after a restart)." ;;
+    status) [ "$(raspi-config nonint get_blanking 2>/dev/null)" = 0 ] && echo on || echo off ;;
+    *) echo "usage: rpi400-helper screen-blank on|off|status"; exit 2 ;;
+    esac
+    ;;
+ssh-set)   # ssh-set on|off|status — log in to the Pi from another computer
+    case "${2:-status}" in
+    on) systemctl enable --now ssh >/dev/null 2>&1 && echo "SSH is on: ssh $(logname 2>/dev/null || echo you)@$(hostname -I | awk '{print $1}')" ;;
+    off) systemctl disable --now ssh >/dev/null 2>&1; echo "SSH is off." ;;
+    status) systemctl is-active ssh >/dev/null 2>&1 && echo on || echo off ;;
+    *) echo "usage: rpi400-helper ssh-set on|off|status"; exit 2 ;;
+    esac
+    ;;
 gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
     case "${2:-status}" in
     on)
@@ -1630,7 +1647,7 @@ reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi400-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|screen-blank on|off|status|ssh-set on|off|status|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

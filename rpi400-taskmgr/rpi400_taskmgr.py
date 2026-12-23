@@ -14,6 +14,7 @@ Tabs
   F6 Web servers - every program serving a web page, turn on / off
   F7 Time       - clock, time zone, internet time, time servers, real-time clock, taskbar clock layout
   F8 Apps       - one-click install / update of your apps and everyday apps, plus three little games
+  F9 Pi settings - screen resolution / refresh rate / rotation / scale, dark mode, screen blanking, SSH
 
 Anything that needs root goes through /usr/local/bin/rpi400-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -893,6 +894,117 @@ set -e
 sudo apt-get {verb} -y {shlex.quote(pkg)}
 echo; echo "== Done."
 """
+
+
+# ---------------------------------------------------------------- Pi settings tab: screen and appearance
+# Screen settings that should stick get their own entry in ~/.config/autostart (the desktop runs those at login).
+# Never ~/.config/labwc/autostart: labwc runs only the first autostart file it finds, so creating one there
+# would stop Raspberry Pi's own (taskbar, desktop icons) from starting.
+AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
+
+
+def screens():
+    """Screens from wlr-randr: [{name, desc, enabled, modes: [(w, h, hz, preferred, current)], transform, scale}]."""
+    rc, out = run(["wlr-randr"], 5)
+    if rc != 0:
+        return []
+    found, cur = [], None
+    for line in out.splitlines():
+        if line and not line.startswith(" "):
+            m = re.match(r'(\S+)\s*"?(.*?)"?$', line)
+            cur = dict(name=m.group(1), desc=m.group(2), enabled=True, modes=[], transform="normal", scale=1.0)
+            found.append(cur)
+            continue
+        if cur is None:
+            continue
+        t = line.strip()
+        m = re.match(r"(\d+)x(\d+) px, ([\d.]+) Hz(?: \((.*)\))?", t)
+        if m:
+            flags = m.group(4) or ""
+            cur["modes"].append((int(m.group(1)), int(m.group(2)), float(m.group(3)),
+                                 "preferred" in flags, "current" in flags))
+        elif t.startswith("Enabled:"):
+            cur["enabled"] = t.split(":", 1)[1].strip() == "yes"
+        elif t.startswith("Transform:"):
+            cur["transform"] = t.split(":", 1)[1].strip()
+        elif t.startswith("Scale:"):
+            try:
+                cur["scale"] = float(t.split(":", 1)[1])
+            except ValueError:
+                pass
+    return found
+
+
+def mode_label(w, h, hz):
+    return f"{w} × {h}   {hz:.0f} Hz" if abs(hz - round(hz)) < 0.05 else f"{w} × {h}   {hz:.2f} Hz"
+
+
+def screen_args(name, mode=None, transform=None, scale=None):
+    a = ["wlr-randr", "--output", name]
+    if mode:
+        a += ["--mode", f"{mode[0]}x{mode[1]}@{mode[2]:.6f}Hz"]
+    if transform:
+        a += ["--transform", transform]
+    if scale:
+        a += ["--scale", f"{scale:g}"]
+    return a
+
+
+def _screen_entry(name):
+    return os.path.join(AUTOSTART_DIR, "rpi400-screen-" + re.sub(r"[^A-Za-z0-9_-]", "_", name) + ".desktop")
+
+
+def screen_keep(name, mode, transform, scale, keep=True):
+    """Make the screen setting stick: a small start-up entry that sets it again each time the desktop starts."""
+    path = _screen_entry(name)
+    if not keep:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    cmd = " ".join(shlex.quote(x) for x in screen_args(name, mode, transform, scale))
+    os.makedirs(AUTOSTART_DIR, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Screen settings for " + name + " (RPi400 Task Manager)\n"
+                f"Exec=sh -c \"sleep 3; {cmd}\"\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def screen_kept(name):
+    return os.path.exists(_screen_entry(name))
+
+
+THEMES_DARK, THEMES_LIGHT = ("PiXnoir", "PiXonyx"), ("PiXflat", "PiXtrix")
+
+
+def pi_themes():
+    have = {os.path.basename(p) for p in glob.glob("/usr/share/themes/*") + glob.glob(os.path.expanduser("~/.themes/*"))}
+    dark = next((t for t in THEMES_DARK if t in have), None)
+    light = next((t for t in THEMES_LIGHT if t in have), None)
+    return dark, light
+
+
+def dark_mode_on():
+    rc, out = run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"], 3)
+    name = out.strip().strip("'")
+    if rc == 0 and name:
+        return name in THEMES_DARK or name.lower().endswith("dark")
+    m = re.search(r"^gtk-theme-name\s*=\s*(\S+)", read_file(os.path.expanduser("~/.config/gtk-3.0/settings.ini")), re.M)
+    return bool(m) and (m.group(1) in THEMES_DARK)
+
+
+def set_dark_mode(on):
+    """Switch the desktop's apps between Raspberry Pi's dark (PiXnoir) and light (PiXflat) theme."""
+    dark, light = pi_themes()
+    theme = dark if on else light
+    if not theme:
+        return False, ("This Pi doesn't have Raspberry Pi's " + ("dark" if on else "light") + " theme installed. "
+                       "Use Appearance Settings instead.")
+    run(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", theme], 4)
+    run(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark" if on else "default"], 4)
+    p = os.path.expanduser("~/.config/gtk-3.0/settings.ini")
+    ini_set(p, "Settings", {"gtk-theme-name": theme, "gtk-application-prefer-dark-theme": "1" if on else "0"})
+    return True, f"{'Dark' if on else 'Light'} mode on ({theme}). Apps already open may need reopening."
 
 
 def fmt_dur(sec):
@@ -2731,6 +2843,52 @@ def apply_style(root):
 
 # ---------------------------------------------------------------- main window
 
+class ConfirmCountdown(tk.Toplevel):
+    """'Keep these settings?' with a countdown: no answer in time means the old setting comes back."""
+
+    def __init__(self, app, question, secs, on_keep, on_revert):
+        super().__init__(app)
+        self.title(APP_NAME)
+        self.configure(bg=C["panel"])
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+        self.left, self.on_keep, self.on_revert, self.done = secs, on_keep, on_revert, False
+        tk.Label(self, text=question, bg=C["panel"], fg=C["fg"], font=(FAM, 13, "bold")).pack(padx=20, pady=(16, 4))
+        self.lbl = tk.Label(self, text="", bg=C["panel"], fg=C["dim"], font=FONT)
+        self.lbl.pack(padx=20)
+        row = tk.Frame(self, bg=C["panel"])
+        row.pack(pady=(10, 16))
+        ttk.Button(row, text="Enter  Keep", style="Accent.TButton", command=self.keep).pack(side="left", padx=6)
+        ttk.Button(row, text="Esc  Go back", command=self.revert).pack(side="left", padx=6)
+        self.bind("<Return>", lambda e: self.keep())
+        self.bind("<Escape>", lambda e: self.revert())
+        self.protocol("WM_DELETE_WINDOW", self.revert)
+        self._tick()
+        self.after(100, lambda: self.winfo_exists() and self.focus_force())
+
+    def _tick(self):
+        if self.done or not self.winfo_exists():
+            return
+        self.lbl.config(text=f"Going back to the old setting in {self.left} s")
+        if self.left <= 0:
+            self.revert()
+            return
+        self.left -= 1
+        self.after(1000, self._tick)
+
+    def keep(self):
+        if not self.done:
+            self.done = True
+            self.destroy()
+            self.on_keep()
+
+    def revert(self):
+        if not self.done:
+            self.done = True
+            self.destroy()
+            self.on_revert()
+
+
 # ---------------------------------------------------------------- built-in games (simple, keyboard only)
 class GameWindow(tk.Toplevel):
     """Base for the little games: a canvas, a score line, P to pause, Enter to restart, Esc to close."""
@@ -3108,7 +3266,7 @@ class App(tk.Tk):
         self._ai_models_seen = None
 
         self.status_var = tk.StringVar(
-            value="F1–F8 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
+            value="F1–F9 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
                   "Ctrl+H hotspot · Ctrl+U update · Ctrl+Q quit")
 
         self._build_header()
@@ -3124,7 +3282,8 @@ class App(tk.Tk):
         self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         tabs = [("  Overview  ", self._build_overview), ("  Processes  ", self._build_processes),
                 ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
-                ("  Time  ", self._build_time), ("  Apps  ", self._build_apps)]
+                ("  Time  ", self._build_time), ("  Apps  ", self._build_apps),
+                ("  Pi settings  ", self._build_settings)]
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
@@ -3947,7 +4106,7 @@ class App(tk.Tk):
 
     # ---------- keys
     def _bind_keys(self):
-        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8")):
+        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9")):
             self.bind_all(f"<{key}>", lambda e, i=i: self.nb.select(i))
             self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, i=i: self.nb.select(i))
         self.bind_all("<Control-m>", lambda e: self._not_typing(e) and self.act_clean_memory())
@@ -4411,6 +4570,200 @@ class App(tk.Tk):
 
     def act_game(self, cls):
         cls(self)
+
+    # ---------- Pi settings
+    def _build_settings(self, f):
+        grid = tk.Frame(f, bg=C["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=8)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="set")
+        self._scr, self._set_loaded = [], False
+
+        def box(title, r, c, **kw):
+            lf = panel(grid)
+            lf.grid(row=r, column=c, sticky="nsew", padx=(0, 6) if c < 2 else 0, pady=(0, 6), **kw)
+            heading(lf, title).pack(fill="x", padx=10, pady=(8, 4))
+            return lf
+
+        def note(parent, text):
+            tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                     anchor="w").pack(fill="x", padx=10, pady=(2, 6))
+
+        def label(parent, text):
+            tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w").pack(fill="x", padx=10)
+
+        d = box("Screen", 0, 0, rowspan=2)
+        label(d, "Screen")
+        self.scr_out = ttk.Combobox(d, state="readonly")
+        self.scr_out.pack(fill="x", padx=10, pady=(0, 6))
+        self.scr_out.bind("<<ComboboxSelected>>", lambda e: self._scr_show())
+        label(d, "Resolution and refresh rate (Hz)")
+        self.scr_mode = ttk.Combobox(d, state="readonly", height=20)
+        self.scr_mode.pack(fill="x", padx=10, pady=(0, 6))
+        label(d, "Rotation")
+        self.scr_rot = ttk.Combobox(d, state="readonly", values=("Normal", "90° (right)", "180° (upside down)", "270° (left)"))
+        self.scr_rot.pack(fill="x", padx=10, pady=(0, 6))
+        label(d, "Size of everything (scale)")
+        self.scr_scale = ttk.Combobox(d, state="readonly", values=("100%", "125%", "150%", "175%", "200%"))
+        self.scr_scale.pack(fill="x", padx=10, pady=(0, 6))
+        self.scr_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(d, text="Keep after restart", variable=self.scr_keep).pack(anchor="w", padx=10)
+        ttk.Button(d, text="Apply", style="Accent.TButton", command=self.act_screen_apply).pack(fill="x", padx=10, pady=(8, 4))
+        self.scr_note = tk.Label(d, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                                 anchor="w")
+        self.scr_note.pack(fill="x", padx=10)
+        note(d, "After a change you have 15 seconds to press Keep, or it goes back by itself — so a setting your "
+                "screen can't show never leaves you with a black screen.")
+        if shutil.which("raindrop"):
+            ttk.Button(d, text="Open Screen Configuration (several screens)",
+                       command=lambda: subprocess.Popen(["raindrop"], start_new_session=True)).pack(fill="x", padx=10, pady=(0, 8))
+
+        a = box("Appearance", 0, 1)
+        arow = tk.Frame(a, bg=C["panel"])
+        arow.pack(fill="x", padx=10, pady=(2, 4))
+        self.dark_switch = ToggleSwitch(arow, "Dark mode", False, command=self.act_dark_mode)
+        self.dark_switch.pack(side="left")
+        self.dark_note = tk.Label(a, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                                  anchor="w")
+        self.dark_note.pack(fill="x", padx=10)
+        note(a, "Switches the desktop's apps and windows between Raspberry Pi's dark (PiXnoir) and light (PiXflat) look.")
+        for prog, text in (("pipanel", "Appearance Settings (wallpaper, taskbar, fonts)"),
+                           ("rpcc", "Control Centre"), ("rc_gui", "Raspberry Pi Configuration")):
+            if shutil.which(prog):
+                ttk.Button(a, text=f"Open {text}", command=lambda p=prog: subprocess.Popen([p], start_new_session=True)).pack(
+                    fill="x", padx=10, pady=(0, 6))
+
+        s = box("Screen saver & remote login", 1, 1)
+        srow = tk.Frame(s, bg=C["panel"])
+        srow.pack(fill="x", padx=10, pady=(2, 4))
+        self.blank_switch = ToggleSwitch(srow, "Screen blanking", False, command=self.act_blank)
+        self.blank_switch.pack(side="left")
+        note(s, "Turns the screen off after about 10 minutes with nothing happening. Switch it off for a dashboard "
+                "or a screen that should always show something. Applies after a restart.")
+        srow2 = tk.Frame(s, bg=C["panel"])
+        srow2.pack(fill="x", padx=10, pady=(2, 4))
+        self.ssh_switch = ToggleSwitch(srow2, "SSH (log in from another computer)", False, command=self.act_ssh)
+        self.ssh_switch.pack(side="left")
+        note(s, "SSH lets you log in to the Pi from a PC's terminal. VNC (the whole desktop) is on the Tools tab.")
+
+        i = box("This Pi", 0, 2, rowspan=2)
+        self.set_info = {}
+        kv = tk.Frame(i, bg=C["panel"])
+        kv.pack(fill="x")
+        for r, k in enumerate(("Model", "System", "Desktop", "Computer name", "Screen", "Theme")):
+            self.set_info[k] = kv_row(kv, r, k)
+            self.set_info[k].config(wraplength=230, justify="left")
+        note(i, "More settings (keyboard, mouse, printers, sound) are in Control Centre or Raspberry Pi Configuration.")
+
+    def _update_settings(self, sd=None):
+        if self._on_tab_idx() != 8 or self._set_loaded:
+            return
+        self._set_loaded = True
+        self._settings_load()
+
+    def _settings_load(self):
+        def work():
+            data = dict(screens=screens(), blank=run_helper("screen-blank", "status", timeout=10)[1].strip(),
+                        ssh=run_helper("ssh-set", "status", timeout=10)[1].strip(), dark=dark_mode_on(),
+                        themes=pi_themes())
+            self.after(0, lambda: self._settings_shown(data))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _settings_shown(self, d):
+        self._scr = d["screens"]
+        self.scr_out["values"] = [f"{x['name']}  {x['desc']}".strip() for x in self._scr]
+        if self._scr:
+            self.scr_out.current(0)
+            self._scr_show()
+        else:
+            self.scr_note.config(text="Couldn't read the screens (wlr-randr isn't available on this desktop). "
+                                      "Use Screen Configuration instead.", fg=C["amber"])
+        self.blank_switch.set(d["blank"] == "on")
+        self.ssh_switch.set(d["ssh"] == "on")
+        self.dark_switch.set(d["dark"])
+        dark, light = d["themes"]
+        self.dark_note.config(text="" if dark and light else "Raspberry Pi's dark/light themes weren't both found.",
+                              fg=C["amber"])
+        model = read_file("/proc/device-tree/model").strip("\x00\n ") or "?"
+        osn = next((l.split("=", 1)[1].strip('"') for l in read_file("/etc/os-release").splitlines()
+                    if l.startswith("PRETTY_NAME=")), "?")
+        desk = os.environ.get("XDG_CURRENT_DESKTOP") or ("Wayland" if os.environ.get("WAYLAND_DISPLAY") else "X11")
+        cur = self._scr[0] if self._scr else None
+        cm = next((m for m in cur["modes"] if m[4]), None) if cur else None
+        self.set_info["Model"].config(text=model)
+        self.set_info["System"].config(text=osn)
+        self.set_info["Desktop"].config(text=desk)
+        self.set_info["Computer name"].config(text=os.uname().nodename)
+        self.set_info["Screen"].config(text=f"{cur['name']}: {mode_label(*cm[:3])}" if cm else "—")
+        self.set_info["Theme"].config(text="Dark" if d["dark"] else "Light")
+
+    def _scr_cur(self):
+        i = self.scr_out.current()
+        return self._scr[i] if 0 <= i < len(self._scr) else None
+
+    def _scr_show(self):
+        s = self._scr_cur()
+        if not s:
+            return
+        modes = sorted(s["modes"], key=lambda m: (-m[0] * m[1], -m[2]))
+        s["sorted"] = modes
+        self.scr_mode["values"] = [mode_label(*m[:3]) + ("  (best)" if m[3] else "") + ("  ← now" if m[4] else "")
+                                   for m in modes]
+        cur = next((i for i, m in enumerate(modes) if m[4]), 0)
+        if modes:
+            self.scr_mode.current(cur)
+        rot = {"normal": 0, "90": 1, "180": 2, "270": 3}.get(s["transform"], 0)
+        self.scr_rot.current(rot)
+        sc = min(range(5), key=lambda i: abs((1 + i * 0.25) - s["scale"]))
+        self.scr_scale.current(sc)
+        self.scr_keep.set(screen_kept(s["name"]))
+        self.scr_note.config(text=f"Now: {mode_label(*modes[cur][:3])}" if modes else "", fg=C["dim"])
+
+    def act_screen_apply(self):
+        s = self._scr_cur()
+        if not s or not s.get("sorted"):
+            return
+        old_mode = next((m for m in s["sorted"] if m[4]), None)
+        old = (old_mode[:3] if old_mode else None, s["transform"], s["scale"])
+        mode = s["sorted"][self.scr_mode.current()][:3]
+        transform = ("normal", "90", "180", "270")[self.scr_rot.current()]
+        scale = 1 + self.scr_scale.current() * 0.25
+        rc, out = run(screen_args(s["name"], mode, transform, scale), 10)
+        if rc != 0:
+            self.scr_note.config(text=f"The screen didn't accept that: {out.strip()[:160]}", fg=C["red"])
+            return
+        keep = self.scr_keep.get()
+
+        def revert():
+            run(screen_args(s["name"], old[0], old[1], old[2]), 10)
+            self.scr_note.config(text="Went back to the old setting.", fg=C["amber"])
+            self._set_loaded = False
+            self._settings_load()
+
+        def kept():
+            try:
+                screen_keep(s["name"], mode, transform, scale, keep)
+            except OSError as e:
+                self.scr_note.config(text=f"Couldn't save it for next time: {e}", fg=C["amber"])
+            self.log(f"🖥 Screen {s['name']}: {mode_label(*mode)}, rotation {transform}, scale {scale:g}"
+                     + (" (kept after restart)" if keep else ""))
+            self._set_loaded = False
+            self._settings_load()
+        ConfirmCountdown(self, "Keep these screen settings?", 15, kept, revert)
+
+    def act_dark_mode(self, on):
+        ok, msg = set_dark_mode(on)
+        self.dark_note.config(text=msg, fg=C["green"] if ok else C["amber"])
+        if not ok:
+            self.dark_switch.set(not on)
+        self.log(("🌙 " if on else "☀ ") + msg, ok=ok)
+
+    def act_blank(self, on):
+        self.run_action("Screen blanking " + ("on" if on else "off"),
+                        lambda: run_helper("screen-blank", "on" if on else "off", timeout=30))
+
+    def act_ssh(self, on):
+        self.run_action("SSH " + ("on" if on else "off"), lambda: run_helper("ssh-set", "on" if on else "off", timeout=30))
 
     # ---------- Web servers
     def _build_sites(self, f):
@@ -5234,7 +5587,8 @@ class App(tk.Tk):
         self.hdr_people.config(text=f"👥 {n} on hotspot" if sd.get("ap_on") else "👥 hotspot off",
                                fg=C["green"] if n else C["fg"])
         for fn in (self._update_overview, self._update_network, self._update_tools, self._update_header,
-                   self._update_ai, self._update_time, self._update_apps):
+                   self._update_ai, self._update_time, self._update_apps,
+                   self._update_settings):
             try:
                 fn(sd)
             except Exception as e:  # noqa

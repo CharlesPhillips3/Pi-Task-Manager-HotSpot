@@ -4,8 +4,13 @@ A Windows-style Task Manager for the Raspberry Pi, with extras for taking a Pi o
 
 ![RPi500+ Task Manager, Tools tab](screenshots/rpi500-tools.png)
 
-## What's new (December 2026, version 2026.12.22.1)
+## What's new (December 2026, version 2026.12.23.3)
 
+- **Time tab** (F7): time zone, internet time or setting it by hand, your own time servers, the Pi 5's real-time clock, and the **taskbar clock's layout** (12/24-hour, seconds, date, hover text) with a live preview. The date and time also fix themselves every 15 minutes.
+- **Apps tab** (F8): one-click install and update for your apps (PiSnip, Tessera Office, Pi Backup Manager and more) and everyday apps (VLC, GIMP, LibreOffice…), plus three little games: Snake, Road Hopper and Para Defense.
+- **Pi settings tab** (F9): screen resolution and refresh rate, rotation and scale (with a safe 15-second *keep?*), dark mode, screen blanking and SSH.
+- **Built-in Wi-Fi switch** in the Bluetooth box: turn off the Pi's own Wi-Fi so it doesn't interfere with Bluetooth.
+- **↻ Restart hotspot**, and the hotspot keeps Wi-Fi power saving off, for devices that keep trying and can't join.
 - **Hotspot Wi-Fi adapter** (Pi 400 / 500+): a drop-down to run the hotspot on a USB Wi-Fi adapter with a better antenna. It's remembered, and the built-in Wi-Fi takes over if the adapter is unplugged.
 - **Web servers tab** (F6): every web server running on the Pi, with a button to open it, turn it off, keep it off after restarts, or turn it on again. It's on the web page too.
 - **Extra voltage** (Pi 5 / 500 / 500+, optional): a box each for CPU Stage 2 and Stage 3, for a board that isn't quite stable there.

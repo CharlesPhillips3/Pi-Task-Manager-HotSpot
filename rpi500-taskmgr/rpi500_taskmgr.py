@@ -10,6 +10,11 @@ Tabs
   F3 Network    - link / RX / TX lights per interface, speeds, hotspot clients
   F4 Tools      - clean memory, Bluetooth rescue & pairing, hotspot + QR,
                   CPU mode (battery saver), overclock presets, NVMe SSD full speed, VNC, startup
+  F5 AI         - a small AI that runs on the Pi
+  F6 Web servers - every program serving a web page, turn on / off
+  F7 Time       - clock, time zone, internet time, time servers, real-time clock, taskbar clock layout
+  F8 Apps       - one-click install / update of your apps and everyday apps, plus three little games
+  F9 Pi settings - screen resolution / refresh rate / rotation / scale, dark mode, screen blanking, SSH
 
 Anything that needs root goes through /usr/local/bin/rpi500-helper,
 which install.sh sets up (with a sudo rule so no password prompts).
@@ -19,6 +24,7 @@ import re
 import csv
 import json
 import queue
+import shlex
 import signal
 import select
 import fcntl
@@ -549,6 +555,456 @@ def hotspot_clients(dev="wlan0"):
             clients.append(dict(mac=mac, ip=ip, name=leases.get(mac, ("", ""))[1],
                                 signal=None, rx=0, tx=0, secs=None))
     return clients
+
+
+# ---------------------------------------------------------------- time & taskbar clock
+CLOCK_PRESETS = (   # (what the taskbar shows, strftime format)
+    ("12:45 PM", "%-I:%M %p"),
+    ("12:45:30 PM", "%-I:%M:%S %p"),
+    ("12:45  (24-hour)", "%R"),
+    ("12:45:30  (24-hour)", "%T"),
+    ("Wed 12:45 PM", "%a %-I:%M %p"),
+    ("Wed Dec 23  12:45 PM", "%a %b %-d  %-I:%M %p"),
+    ("12/23/2026  12:45 PM", "%m/%d/%Y  %-I:%M %p"),
+    ("Wednesday, December 23  12:45 PM", "%A, %B %-d  %-I:%M %p"),
+)
+HOVER_PRESETS = (("Wednesday 12/23/26", "%A %x"), ("Wednesday, December 23, 2026", "%A, %B %-d, %Y"),
+                 ("12/23/2026  EST (UTC-0500)", "%m/%d/%Y  %Z (UTC%z)"))
+# Setting names the clock widget may use. The Raspberry Pi taskbar keeps them in its own plug-in, so the
+# Task Manager reads which of these that plug-in really uses (see taskbar_clock_keys) and only writes those.
+CLOCK_KEY_NAMES = {
+    "time": ("ClockFmt", "clock_format", "time_format", "TimeFmt", "clock_fmt", "time_fmt", "format"),
+    "hover": ("TooltipFmt", "tooltip_format", "date_format", "DateFmt", "tooltip_fmt", "date_fmt"),
+    "bold": ("BoldFont", "bold_font", "bold"),
+}
+LX_PANEL_FILES = ("~/.config/lxpanel-pi/panels/panel", "~/.config/lxpanel/LXDE-pi/panels/panel")
+
+
+def wf_panel_ini():
+    """The Raspberry Pi taskbar's settings file (wf-panel-pi; older versions used ~/.config/wf-panel-pi.ini)."""
+    new = os.path.expanduser("~/.config/wf-panel-pi/wf-panel-pi.ini")
+    old = os.path.expanduser("~/.config/wf-panel-pi.ini")
+    return old if os.path.exists(old) and not os.path.exists(new) else new
+
+
+def taskbar_kind():
+    """'wf' (Raspberry Pi taskbar on Wayland: labwc / Wayfire), 'lx' (older X11 desktop), or None."""
+    if shutil.which("wf-panel-pi") or run(["pgrep", "-x", "wf-panel-pi"], 2)[0] == 0:
+        return "wf"
+    if any(os.path.exists(os.path.expanduser(p)) for p in LX_PANEL_FILES) or shutil.which("lxpanel-pi"):
+        return "lx"
+    return None
+
+
+def taskbar_clock_keys():
+    """{'time': name, 'hover': name, 'bold': name} that the taskbar's clock plug-in really reads.
+    The names are compiled into the plug-in, so they're read from the plug-in's file."""
+    found = {}
+    libs = (glob.glob("/usr/lib/*/wf-panel-pi/libclock.so") + glob.glob("/usr/lib/wf-panel-pi/libclock.so")
+            + glob.glob("/usr/lib/*/wf-panel-pi/*clock*.so"))
+    words = set()
+    for lib in libs[:3]:
+        try:
+            with open(lib, "rb") as f:
+                data = f.read(8 * 1024 * 1024)
+            words |= {w.decode() for w in re.findall(rb"(?<![\x21-\x7e])([A-Za-z_][A-Za-z0-9_]{2,30})(?=\x00)", data)}
+        except OSError:
+            pass
+    for role, names in CLOCK_KEY_NAMES.items():
+        hit = next((n for n in names if n in words), None)
+        if hit:
+            found[role] = hit
+    return found, libs[:1]
+
+
+def ini_get(path, section, key):
+    sec = None
+    for line in read_file(path).splitlines():
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            sec = t[1:-1]
+        elif sec == section and "=" in t and not t.startswith(("#", ";")):
+            k, v = t.split("=", 1)
+            if k.strip() == key:
+                return v.strip()
+    return None
+
+
+def ini_set(path, section, values):
+    """Set keys in one [section] of an ini file, keeping everything else (comments included) as it was.
+    A value of None removes the key."""
+    lines = read_file(path).splitlines()
+    out, sec, done, i_end = [], None, set(), None
+    for line in lines:
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            if sec == section:
+                i_end = len(out)
+            sec = t[1:-1]
+            out.append(line)
+            continue
+        if sec == section and "=" in t and not t.startswith(("#", ";")):
+            k = t.split("=", 1)[0].strip()
+            if k in values:
+                if values[k] is not None and k not in done:
+                    out.append(f"{k}={values[k]}")
+                done.add(k)
+                continue
+        out.append(line)
+    if sec == section:
+        i_end = len(out)
+    add = [f"{k}={v}" for k, v in values.items() if k not in done and v is not None]
+    if add:
+        if i_end is None:
+            out += ([""] if out and out[-1].strip() else []) + [f"[{section}]"] + add
+        else:
+            while i_end > 0 and not out[i_end - 1].strip():
+                i_end -= 1
+            out[i_end:i_end] = add
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)   # the taskbar notices the change and redraws by itself
+
+
+def lx_panel_file():
+    for p in LX_PANEL_FILES:
+        p = os.path.expanduser(p)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def taskbar_clock_read():
+    """(kind, current time format, current hover format, bold or None, keys found, note)."""
+    kind = taskbar_kind()
+    if kind == "wf":
+        keys, libs = taskbar_clock_keys()
+        ini = wf_panel_ini()
+        get = lambda role: ini_get(ini, "clock", keys[role]) if role in keys else None  # noqa: E731
+        note = ("Raspberry Pi taskbar · settings: " + ", ".join(f"{r} = {k}" for r, k in keys.items())) if keys else \
+            ("Raspberry Pi taskbar, but its clock's setting names weren't found in "
+             f"{libs[0] if libs else 'its plug-in'}. Right-click the taskbar clock → Configure to change it there.")
+        bold = get("bold")
+        return kind, get("time"), get("hover"), (bold in ("true", "1")) if bold is not None else None, keys, note
+    if kind == "lx":
+        p = lx_panel_file()
+        txt = read_file(p) if p else ""
+        m = re.search(r"type=dclock.*?Config\s*\{(.*?)\}", txt, re.S)
+        blk = m.group(1) if m else ""
+        g = lambda k: (re.search(rf"^\s*{k}=(.*)$", blk, re.M) or [None, None])[1]  # noqa: E731
+        keys = {"time": "ClockFmt", "hover": "TooltipFmt", "bold": "BoldFont"}
+        return kind, g("ClockFmt"), g("TooltipFmt"), g("BoldFont") == "1", keys, "Older X11 taskbar (lxpanel)"
+    return None, None, None, None, {}, "No Raspberry Pi taskbar found on this desktop."
+
+
+def taskbar_clock_write(time_fmt, hover_fmt, bold=None):
+    """Change the taskbar clock. Returns (ok, message)."""
+    kind = taskbar_kind()
+    if kind == "wf":
+        keys, _ = taskbar_clock_keys()
+        if "time" not in keys:
+            return False, ("Couldn't find which setting the taskbar clock uses on this Pi. Right-click the clock "
+                           "on the taskbar → Configure to change it there.")
+        vals = {keys["time"]: time_fmt}
+        if "hover" in keys and hover_fmt is not None:
+            vals[keys["hover"]] = hover_fmt
+        if "bold" in keys and bold is not None:
+            vals[keys["bold"]] = "true" if bold else "false"
+        ini_set(wf_panel_ini(), "clock", vals)
+        return True, "Taskbar clock changed."
+    if kind == "lx":
+        p = lx_panel_file()
+        if not p:
+            src = "/etc/xdg/lxpanel-pi/panels/panel"
+            if not os.path.exists(src):
+                return False, "Couldn't find the taskbar's settings file."
+            p = os.path.expanduser(LX_PANEL_FILES[0])
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copy(src, p)
+        txt = read_file(p)
+        m = re.search(r"(type=dclock.*?Config\s*\{)(.*?)(\})", txt, re.S)
+        if not m:
+            return False, "The taskbar has no clock to change."
+        blk = m.group(2)
+        for k, v in (("ClockFmt", time_fmt), ("TooltipFmt", hover_fmt), ("BoldFont", None if bold is None else int(bold))):
+            if v is None:
+                continue
+            if re.search(rf"^\s*{k}=", blk, re.M):
+                blk = re.sub(rf"^(\s*){k}=.*$", lambda mm: f"{mm.group(1)}{k}={v}", blk, flags=re.M)
+            else:
+                blk = blk.rstrip() + f"\n    {k}={v}\n  "
+        with open(p, "w") as f:
+            f.write(txt[:m.start(2)] + blk + txt[m.end(2):])
+        for cmd in (["lxpanelctl-pi", "refresh"], ["lxpanelctl", "restart"]):
+            if shutil.which(cmd[0]):
+                run(cmd, 5)
+                break
+        return True, "Taskbar clock changed."
+    return False, "No Raspberry Pi taskbar found on this desktop."
+
+
+def strftime_safe(fmt, t=None):
+    try:
+        return time.strftime(fmt, time.localtime(t)) if fmt else ""
+    except (ValueError, TypeError):
+        return "(that format doesn't work)"
+
+
+def time_status():
+    """Everything the Time tab shows, gathered off the main thread."""
+    d = {}
+    rc, out = run(["timedatectl", "show"], 4)
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k] = v
+    _, out = run(["timedatectl", "show-timesync", "-p", "ServerName", "-p", "ServerAddress", "--value"], 4)
+    vals = [v for v in out.splitlines() if v.strip()]
+    d["server"] = vals[0] if vals else ""
+    d["auto_check"] = run(["systemctl", "is-enabled", "rpi500-clock.timer"], 3)[1].strip() == "enabled"
+    d["manual"] = os.path.exists("/etc/systemd/system/rpi500-clock.timer.manual")
+    custom = read_file("/etc/systemd/timesyncd.conf.d/rpi500-taskmgr.conf")
+    m = re.search(r"^NTP=(.*)$", custom, re.M)
+    d["ntp_custom"] = m.group(1).strip() if m else ""
+    rtc = "/sys/class/rtc/rtc0"
+    if os.path.exists(rtc):
+        d["rtc"] = f"{read_file(rtc + '/date').strip()} {read_file(rtc + '/time').strip()} UTC"
+    d["rtc_charge"] = "rpi500-taskmgr clock battery" in read_file(CFG_PATH)
+    if "zones" not in time_status.__dict__:
+        _, out = run(["timedatectl", "list-timezones"], 6)
+        time_status.zones = [z for z in out.splitlines() if z.strip()]
+    d["zones"] = time_status.zones
+    return d
+
+
+def builtin_wifi_state():
+    """(found, off, kept_off): the Pi's built-in Wi-Fi (not USB adapters), read from /sys and config.txt."""
+    kept = "rpi500-taskmgr built-in wifi off" in read_file(CFG_PATH)
+    for rk in glob.glob("/sys/class/rfkill/rfkill*"):
+        if read_file(rk + "/type").strip() != "wlan":
+            continue
+        if "/usb" in os.path.realpath(rk + "/device"):
+            continue
+        return True, read_file(rk + "/soft").strip() == "1", kept
+    return kept, kept, kept   # with the overlay on, the built-in Wi-Fi isn't there at all
+
+
+# ---------------------------------------------------------------- Apps tab: one-click installs
+GH = "https://github.com/CharlesPhillips3"
+# (id, icon, name, what it does, repo, install command run inside the downloaded folder, open: url or command)
+MY_APPS = (
+    ("pisnip", "✂", "PiSnip", "Snipping Tool for the Pi: snip, draw on and save the screen.", "pisnip",
+     "bash install.sh", "pisnip"),
+    ("tessera", "▦", "Tessera Office", "Office suite: documents, sheets, slides, mail, notes and a web builder.",
+     "tessera-office", "bash install.sh", "https://charlesphillips3.github.io/tessera-office/"),
+    ("backup", "💾", "Pi Backup Manager", "Whole-Pi backups to the disk you choose, on a schedule.", "pi-backup-manager",
+     "sudo bash install.sh", None),
+    ("launchfix", "🚀", "Launch Fixer", "Stops the “Execute File” question on desktop shortcuts.",
+     "raspberry-pi-launch-fixer", "bash install.sh", None),
+    ("pulse", "📈", "Claude Pulse", "Dashboard for Claude: status, model speed and usage resets.", "claude-pulse",
+     "bash install.sh", "http://localhost:8787/"),
+    ("perfsec", "🔒", "Pi-Performance / Security", "Auto-lock, log in once, and Pi clock settings.",
+     "pi-performance-security", "bash install.sh", None),
+    ("startup", "⏻", "PiStartup", "See everything that starts with the Pi and switch it off or on.", "Pi-Startup",
+     "bash install.sh", None),
+    ("poddeck", "⬢", "PodDeck", "Web dashboard for Podman containers.", "Pi-PodDeck-GUI", "bash install.sh", None),
+    ("piportal", "🖥", "PiPortal", "See and hear the Pi from any web browser.", "Remote-PI-HTML5", "./install.sh",
+     "http://localhost:6090/"),
+    ("shelf", "📚", "The Shelf", "Your own private SharePoint: files and pages on every device.", "the-shelf",
+     "bash install.sh", "http://localhost:8080/"),
+    ("ponlab", "⚡", "PON Lab", "AMI meter outage simulator.", "ponlab", "sudo ./install.sh", None),
+    ("ethshare", "🔌", "Ethernet Share", "Share the Pi's internet out of its Ethernet port.", "eth-share",
+     "mkdir -p ~/.local/share/applications && printf '[Desktop Entry]\\nType=Application\\nName=Ethernet Share\\n"
+     "Exec=python3 %s/eth_share.py\\nIcon=network-wired\\nCategories=Network;\\n' \"$PWD\" "
+     "> ~/.local/share/applications/eth-share.desktop && echo 'Added Ethernet Share to the menu (Internet).'",
+     "python3 ~/Apps/eth-share/eth_share.py"),
+    ("suite", "🗄", "Pi Server Suite", "Server Room hub plus the server apps you pick.", "pi-server-suite",
+     "bash 'Install Pi Server Suite.sh'", None),
+)
+# (id, icon, name, what it does, apt package, program it adds)
+APT_APPS = (
+    ("vlc", "🎬", "VLC", "Plays almost any video or music file.", "vlc", "vlc"),
+    ("gimp", "🎨", "GIMP", "Photo and picture editor.", "gimp", "gimp"),
+    ("libreoffice", "📝", "LibreOffice", "Word processor, spreadsheets and presentations.", "libreoffice", "libreoffice"),
+    ("firefox", "🦊", "Firefox", "Web browser.", "firefox", "firefox"),
+    ("imager", "💿", "Raspberry Pi Imager", "Put Raspberry Pi OS (and more) on SD cards and SSDs.", "rpi-imager", "rpi-imager"),
+    ("arduino", "♾", "Arduino IDE", "Write and upload programs to Arduino and ESP32 boards.", "arduino", "arduino"),
+)
+APPS_DIR = os.path.expanduser("~/Apps")
+
+
+def app_installed(app_id, repo=None, prog=None):
+    if prog and shutil.which(prog):
+        return True
+    return bool(repo) and os.path.isdir(os.path.join(APPS_DIR, repo))
+
+
+def open_terminal(title, script_text):
+    """Run a shell script in a terminal window, so installers can ask questions and show their progress."""
+    d = os.path.expanduser("~/.cache/rpi500-taskmgr")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, re.sub(r"[^A-Za-z0-9_-]", "_", title) + ".sh")
+    with open(path, "w") as f:
+        f.write(script_text)
+    for term, args in (("lxterminal", ["-t", title, "-e", f"bash {shlex.quote(path)}"]),
+                       ("x-terminal-emulator", ["-e", "bash", path]), ("foot", ["-T", title, "bash", path]),
+                       ("xterm", ["-T", title, "-e", "bash", path])):
+        if shutil.which(term):
+            subprocess.Popen([term] + args, start_new_session=True)
+            return True
+    return False
+
+
+def repo_install_script(name, repo, cmd):
+    url = f"{GH}/{repo}"
+    return f"""#!/bin/bash
+# {name}: download (or update) from GitHub into ~/Apps/{repo}, then run its own installer
+trap 'echo; read -rp "Press Enter to close this window " _' EXIT
+echo "== {name}"
+sudo -n {HELPER} clock-fix quiet 2>/dev/null   # a wrong date makes the download fail
+set -e
+mkdir -p "$HOME/Apps"; cd "$HOME/Apps"
+if command -v git >/dev/null; then
+    if [ -d {shlex.quote(repo)}/.git ] && git -C {shlex.quote(repo)} pull --ff-only; then
+        echo "== Updated to the newest version"
+    else
+        rm -rf {shlex.quote(repo)}; git clone --depth 1 {url}.git {shlex.quote(repo)}
+    fi
+else
+    rm -rf {shlex.quote(repo)}; mkdir {shlex.quote(repo)}
+    curl -fsSL {url}/archive/HEAD.tar.gz | tar -xz -C {shlex.quote(repo)} --strip-components=1
+fi
+cd {shlex.quote(repo)}
+echo "== Running its installer: {cmd.replace('"', "'")}"
+{cmd}
+echo; echo "== {name} is installed."
+"""
+
+
+def apt_install_script(name, pkg, remove=False):
+    verb = "remove" if remove else "install"
+    return f"""#!/bin/bash
+trap 'echo; read -rp "Press Enter to close this window " _' EXIT
+echo "== {'Removing' if remove else 'Installing'} {name}"
+sudo -n {HELPER} clock-fix quiet 2>/dev/null
+set -e
+{'' if remove else 'sudo apt-get update'}
+sudo apt-get {verb} -y {shlex.quote(pkg)}
+echo; echo "== Done."
+"""
+
+
+# ---------------------------------------------------------------- Pi settings tab: screen and appearance
+# Screen settings that should stick get their own entry in ~/.config/autostart (the desktop runs those at login).
+# Never ~/.config/labwc/autostart: labwc runs only the first autostart file it finds, so creating one there
+# would stop Raspberry Pi's own (taskbar, desktop icons) from starting.
+AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
+
+
+def screens():
+    """Screens from wlr-randr: [{name, desc, enabled, modes: [(w, h, hz, preferred, current)], transform, scale}]."""
+    rc, out = run(["wlr-randr"], 5)
+    if rc != 0:
+        return []
+    found, cur = [], None
+    for line in out.splitlines():
+        if line and not line.startswith(" "):
+            m = re.match(r'(\S+)\s*"?(.*?)"?$', line)
+            cur = dict(name=m.group(1), desc=m.group(2), enabled=True, modes=[], transform="normal", scale=1.0)
+            found.append(cur)
+            continue
+        if cur is None:
+            continue
+        t = line.strip()
+        m = re.match(r"(\d+)x(\d+) px, ([\d.]+) Hz(?: \((.*)\))?", t)
+        if m:
+            flags = m.group(4) or ""
+            cur["modes"].append((int(m.group(1)), int(m.group(2)), float(m.group(3)),
+                                 "preferred" in flags, "current" in flags))
+        elif t.startswith("Enabled:"):
+            cur["enabled"] = t.split(":", 1)[1].strip() == "yes"
+        elif t.startswith("Transform:"):
+            cur["transform"] = t.split(":", 1)[1].strip()
+        elif t.startswith("Scale:"):
+            try:
+                cur["scale"] = float(t.split(":", 1)[1])
+            except ValueError:
+                pass
+    return found
+
+
+def mode_label(w, h, hz):
+    return f"{w} × {h}   {hz:.0f} Hz" if abs(hz - round(hz)) < 0.05 else f"{w} × {h}   {hz:.2f} Hz"
+
+
+def screen_args(name, mode=None, transform=None, scale=None):
+    a = ["wlr-randr", "--output", name]
+    if mode:
+        a += ["--mode", f"{mode[0]}x{mode[1]}@{mode[2]:.6f}Hz"]
+    if transform:
+        a += ["--transform", transform]
+    if scale:
+        a += ["--scale", f"{scale:g}"]
+    return a
+
+
+def _screen_entry(name):
+    return os.path.join(AUTOSTART_DIR, "rpi500-screen-" + re.sub(r"[^A-Za-z0-9_-]", "_", name) + ".desktop")
+
+
+def screen_keep(name, mode, transform, scale, keep=True):
+    """Make the screen setting stick: a small start-up entry that sets it again each time the desktop starts."""
+    path = _screen_entry(name)
+    if not keep:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    cmd = " ".join(shlex.quote(x) for x in screen_args(name, mode, transform, scale))
+    os.makedirs(AUTOSTART_DIR, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Screen settings for " + name + " (RPi500+ Task Manager)\n"
+                f"Exec=sh -c \"sleep 3; {cmd}\"\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def screen_kept(name):
+    return os.path.exists(_screen_entry(name))
+
+
+THEMES_DARK, THEMES_LIGHT = ("PiXnoir", "PiXonyx"), ("PiXflat", "PiXtrix")
+
+
+def pi_themes():
+    have = {os.path.basename(p) for p in glob.glob("/usr/share/themes/*") + glob.glob(os.path.expanduser("~/.themes/*"))}
+    dark = next((t for t in THEMES_DARK if t in have), None)
+    light = next((t for t in THEMES_LIGHT if t in have), None)
+    return dark, light
+
+
+def dark_mode_on():
+    rc, out = run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"], 3)
+    name = out.strip().strip("'")
+    if rc == 0 and name:
+        return name in THEMES_DARK or name.lower().endswith("dark")
+    m = re.search(r"^gtk-theme-name\s*=\s*(\S+)", read_file(os.path.expanduser("~/.config/gtk-3.0/settings.ini")), re.M)
+    return bool(m) and (m.group(1) in THEMES_DARK)
+
+
+def set_dark_mode(on):
+    """Switch the desktop's apps between Raspberry Pi's dark (PiXnoir) and light (PiXflat) theme."""
+    dark, light = pi_themes()
+    theme = dark if on else light
+    if not theme:
+        return False, ("This Pi doesn't have Raspberry Pi's " + ("dark" if on else "light") + " theme installed. "
+                       "Use Appearance Settings instead.")
+    run(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", theme], 4)
+    run(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark" if on else "default"], 4)
+    p = os.path.expanduser("~/.config/gtk-3.0/settings.ini")
+    ini_set(p, "Settings", {"gtk-theme-name": theme, "gtk-application-prefer-dark-theme": "1" if on else "0"})
+    return True, f"{'Dark' if on else 'Light'} mode on ({theme}). Apps already open may need reopening."
 
 
 def fmt_dur(sec):
@@ -2386,6 +2842,395 @@ def apply_style(root):
 
 
 # ---------------------------------------------------------------- main window
+
+class ConfirmCountdown(tk.Toplevel):
+    """'Keep these settings?' with a countdown: no answer in time means the old setting comes back."""
+
+    def __init__(self, app, question, secs, on_keep, on_revert):
+        super().__init__(app)
+        self.title(APP_NAME)
+        self.configure(bg=C["panel"])
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+        self.left, self.on_keep, self.on_revert, self.done = secs, on_keep, on_revert, False
+        tk.Label(self, text=question, bg=C["panel"], fg=C["fg"], font=(FAM, 13, "bold")).pack(padx=20, pady=(16, 4))
+        self.lbl = tk.Label(self, text="", bg=C["panel"], fg=C["dim"], font=FONT)
+        self.lbl.pack(padx=20)
+        row = tk.Frame(self, bg=C["panel"])
+        row.pack(pady=(10, 16))
+        ttk.Button(row, text="Enter  Keep", style="Accent.TButton", command=self.keep).pack(side="left", padx=6)
+        ttk.Button(row, text="Esc  Go back", command=self.revert).pack(side="left", padx=6)
+        self.bind("<Return>", lambda e: self.keep())
+        self.bind("<Escape>", lambda e: self.revert())
+        self.protocol("WM_DELETE_WINDOW", self.revert)
+        self._tick()
+        self.after(100, lambda: self.winfo_exists() and self.focus_force())
+
+    def _tick(self):
+        if self.done or not self.winfo_exists():
+            return
+        self.lbl.config(text=f"Going back to the old setting in {self.left} s")
+        if self.left <= 0:
+            self.revert()
+            return
+        self.left -= 1
+        self.after(1000, self._tick)
+
+    def keep(self):
+        if not self.done:
+            self.done = True
+            self.destroy()
+            self.on_keep()
+
+    def revert(self):
+        if not self.done:
+            self.done = True
+            self.destroy()
+            self.on_revert()
+
+
+# ---------------------------------------------------------------- built-in games (simple, keyboard only)
+class GameWindow(tk.Toplevel):
+    """Base for the little games: a canvas, a score line, P to pause, Enter to restart, Esc to close."""
+    W, H, TICK, TITLE, HELP = 600, 440, 100, "Game", ""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.title(self.TITLE)
+        self.configure(bg=C["panel"])
+        self.resizable(False, False)
+        self.info = tk.Label(self, text="", bg=C["panel"], fg=C["fg"], font=FONT_B, anchor="w")
+        self.info.pack(fill="x", padx=10, pady=(8, 2))
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, bg="#0b1020", highlightthickness=0)
+        self.cv.pack(padx=10)
+        tk.Label(self, text=self.HELP + "   ·   P pause · Enter new game · Esc close", bg=C["panel"], fg=C["dim"],
+                 font=FONT_S).pack(fill="x", padx=10, pady=(2, 8))
+        self.keys = set()
+        self.bind("<KeyPress>", self._down)
+        self.bind("<KeyRelease>", lambda e: self.keys.discard(e.keysym))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.best = 0
+        self._job = None
+        self.new_game()
+        self.after(100, lambda: self.winfo_exists() and self.focus_force())
+
+    def _down(self, e):
+        k = e.keysym
+        if k in ("p", "P"):
+            self.paused = not self.paused
+            return
+        if k == "Return":
+            self.new_game()
+            return
+        self.keys.add(k)
+        self.key(k)
+
+    def key(self, k):
+        pass
+
+    def new_game(self):
+        self.score, self.over, self.paused = 0, False, False
+        self.reset()
+        if self._job:
+            self.after_cancel(self._job)
+        self._loop()
+
+    def _loop(self):
+        if not self.winfo_exists():
+            return
+        if not self.over and not self.paused:
+            self.step()
+        self.cv.delete("all")
+        self.draw()
+        if self.over:
+            self.best = max(self.best, self.score)
+            self.cv.create_text(self.W / 2, self.H / 2, text="GAME OVER", fill="#ff6b6b", font=(FAM, 28, "bold"))
+            self.cv.create_text(self.W / 2, self.H / 2 + 36, text="Enter to play again", fill="#ffffff", font=FONT_B)
+        elif self.paused:
+            self.cv.create_text(self.W / 2, self.H / 2, text="PAUSED", fill="#ffffff", font=(FAM, 24, "bold"))
+        self.info.config(text=f"{self.TITLE}    Score {self.score}    Best {max(self.best, self.score)}" + self.extra())
+        self._job = self.after(self.speed(), self._loop)
+
+    def speed(self):
+        return self.TICK
+
+    def extra(self):
+        return ""
+
+
+class SnakeGame(GameWindow):
+    """Snake: eat the apples, grow longer, don't hit the walls or yourself."""
+    TITLE, HELP, CELL = "Snake", "Arrow keys steer", 20
+    W, H = 600, 440
+
+    def reset(self):
+        self.cols, self.rows = self.W // self.CELL, self.H // self.CELL
+        cx, cy = self.cols // 2, self.rows // 2
+        self.body = [(cx - i, cy) for i in range(4)]
+        self.dir = self.next_dir = (1, 0)
+        self.grow, self.level = 0, 1
+        self.food = self._free()
+
+    def _free(self):
+        import random
+        while True:
+            p = (random.randrange(1, self.cols - 1), random.randrange(1, self.rows - 1))
+            if p not in self.body:
+                return p
+
+    def key(self, k):
+        d = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}.get(k)
+        if d and (d[0] != -self.dir[0] or d[1] != -self.dir[1]):
+            self.next_dir = d
+
+    def speed(self):
+        return max(45, 130 - self.level * 10)
+
+    def extra(self):
+        return f"    Level {self.level}    Length {len(self.body)}"
+
+    def step(self):
+        self.dir = self.next_dir
+        hx, hy = self.body[0][0] + self.dir[0], self.body[0][1] + self.dir[1]
+        if not (0 < hx < self.cols - 1 and 0 < hy < self.rows - 1) or (hx, hy) in self.body[:-1]:
+            self.over = True
+            return
+        self.body.insert(0, (hx, hy))
+        if (hx, hy) == self.food:
+            self.score += 10 * self.level
+            self.grow += 3
+            self.food = self._free()
+            if self.score >= self.level * 100:
+                self.level += 1
+        if self.grow:
+            self.grow -= 1
+        else:
+            self.body.pop()
+
+    def draw(self):
+        c, cv = self.CELL, self.cv
+        cv.create_rectangle(0, 0, self.W, c, fill="#3b4a7a", width=0)
+        cv.create_rectangle(0, self.H - c, self.W, self.H, fill="#3b4a7a", width=0)
+        cv.create_rectangle(0, 0, c, self.H, fill="#3b4a7a", width=0)
+        cv.create_rectangle(self.W - c, 0, self.W, self.H, fill="#3b4a7a", width=0)
+        fx, fy = self.food
+        cv.create_oval(fx * c + 3, fy * c + 3, fx * c + c - 3, fy * c + c - 3, fill="#ff5d5d", width=0)
+        for i, (x, y) in enumerate(self.body):
+            cv.create_rectangle(x * c + 1, y * c + 1, x * c + c - 1, y * c + c - 1,
+                                fill="#ffd34d" if i == 0 else "#7ad36b", width=0)
+
+
+class HopperGame(GameWindow):
+    """Road Hopper: get the frog across the road and the river to a free spot at the top."""
+    TITLE, HELP, TICK = "Road Hopper", "Arrow keys hop", 50
+    W, H, S = 600, 480, 40   # 12 rows of 40 px
+
+    def reset(self):
+        self.lives, self.homes, self.level = 3, [False] * 5, 1
+        self._lanes()
+        self._frog_home()
+
+    def _lanes(self):
+        import random
+        sp = 1 + (self.level - 1) * 0.35
+        # row: (kind, speed px/tick, length px, gap px)
+        self.lane_def = {10: ("car", 2.0 * sp, 60, 170), 9: ("car", -2.6 * sp, 50, 200), 8: ("car", 3.2 * sp, 80, 230),
+                         7: ("car", -2.2 * sp, 50, 150), 5: ("log", 1.4 * sp, 140, 120), 4: ("log", -1.8 * sp, 100, 140),
+                         3: ("log", 1.1 * sp, 180, 130), 2: ("log", -1.5 * sp, 120, 120)}
+        self.objs = {}
+        for row, (kind, v, ln, gap) in self.lane_def.items():
+            x, lst = random.randrange(0, gap), []
+            while x < self.W + ln:
+                lst.append(x)
+                x += ln + gap
+            self.objs[row] = lst
+
+    def _frog_home(self):
+        self.fx, self.fy = self.W / 2 - self.S / 2, 11
+
+    def key(self, k):
+        if self.over or self.paused:
+            return
+        if k == "Up":
+            self.fy -= 1
+            self.score += 5
+        elif k == "Down" and self.fy < 11:
+            self.fy += 1
+        elif k == "Left":
+            self.fx = max(0, self.fx - self.S)
+        elif k == "Right":
+            self.fx = min(self.W - self.S, self.fx + self.S)
+        if self.fy <= 1:
+            self._at_top()
+
+    def _at_top(self):
+        slot = int((self.fx + self.S / 2) // (self.W / 5))
+        if 0 <= slot < 5 and not self.homes[slot] and self.fy == 1:
+            self.homes[slot] = True
+            self.score += 50
+            if all(self.homes):
+                self.score += 200
+                self.level += 1
+                self.homes = [False] * 5
+                self._lanes()
+            self._frog_home()
+        else:
+            self._die()
+
+    def _die(self):
+        self.lives -= 1
+        if self.lives <= 0:
+            self.over = True
+        else:
+            self._frog_home()
+
+    def extra(self):
+        return f"    Lives {self.lives}    Level {self.level}"
+
+    def step(self):
+        for row, (kind, v, ln, gap) in self.lane_def.items():
+            span = len(self.objs[row]) * (ln + gap)
+            self.objs[row] = [((x + v + ln) % span) - ln for x in self.objs[row]]
+        row = self.fy
+        if row in self.lane_def:
+            kind, v, ln, _ = self.lane_def[row]
+            hit = any(x < self.fx + self.S - 8 and self.fx + 8 < x + ln for x in self.objs[row])
+            if kind == "car" and hit:
+                self._die()
+            elif kind == "log":
+                if not hit:
+                    self._die()
+                else:
+                    self.fx += v
+                    if self.fx < -10 or self.fx > self.W - self.S + 10:
+                        self._die()
+
+    def draw(self):
+        cv, S, W = self.cv, self.S, self.W
+        cv.create_rectangle(0, 0, W, 2 * S, fill="#1f5130", width=0)            # top bank with 5 spots
+        for i in range(5):
+            x0 = i * W / 5 + W / 10 - S / 2
+            cv.create_rectangle(x0, S + 2, x0 + S, 2 * S - 2, fill="#0e2f6b" if not self.homes[i] else "#3a8f3a", width=0)
+            if self.homes[i]:
+                cv.create_oval(x0 + 6, S + 8, x0 + S - 6, 2 * S - 8, fill="#7ad36b", width=0)
+        cv.create_rectangle(0, 2 * S, W, 6 * S, fill="#123a8c", width=0)         # river rows 2-5
+        cv.create_rectangle(0, 6 * S, W, 7 * S, fill="#4a3f6b", width=0)         # safe strip
+        cv.create_rectangle(0, 7 * S, W, 11 * S, fill="#2b2b2b", width=0)        # road rows 7-10
+        for r in (8, 9, 10):
+            for x in range(0, W, 60):
+                cv.create_line(x, r * S, x + 30, r * S, fill="#777777", dash=(4, 4))
+        cv.create_rectangle(0, 11 * S, W, 12 * S, fill="#4a3f6b", width=0)       # start strip
+        colors = ("#e74c3c", "#f1c40f", "#3498db", "#e67e22")
+        for row, (kind, v, ln, _) in self.lane_def.items():
+            for x in self.objs[row]:
+                y = row * S
+                if kind == "car":
+                    cv.create_rectangle(x, y + 7, x + ln, y + S - 7, fill=colors[row % 4], width=0)
+                    cv.create_rectangle(x + (ln - 14 if v > 0 else 4), y + 10, x + (ln - 4 if v > 0 else 14),
+                                        y + S - 10, fill="#cfe8ff", width=0)
+                else:
+                    cv.create_rectangle(x, y + 6, x + ln, y + S - 6, fill="#8b5a2b", outline="#5e3b1a")
+        x, y = self.fx, self.fy * S
+        cv.create_oval(x + 6, y + 6, x + S - 6, y + S - 6, fill="#46d160", outline="#1e7a2f", width=2)
+        cv.create_oval(x + 11, y + 9, x + 17, y + 15, fill="white", width=0)
+        cv.create_oval(x + S - 17, y + 9, x + S - 11, y + 15, fill="white", width=0)
+
+
+class ParaGame(GameWindow):
+    """Para Defense: turn the gun and shoot helicopters and paratroopers before four of them land."""
+    TITLE, HELP, TICK = "Para Defense", "← → turn the gun · Space fires", 33
+    W, H = 640, 440
+
+    def reset(self):
+        self.angle, self.bullets, self.helis, self.troops, self.landed, self.t = 90.0, [], [], [], [], 0
+        self.cool = 0
+
+    def extra(self):
+        return f"    Landed {len(self.landed)} of 4"
+
+    def step(self):
+        import math
+        import random
+        self.t += 1
+        if "Left" in self.keys:
+            self.angle = min(170, self.angle + 3)
+        if "Right" in self.keys:
+            self.angle = max(10, self.angle - 3)
+        self.cool = max(0, self.cool - 1)
+        if "space" in self.keys and not self.cool:
+            a = math.radians(self.angle)
+            self.bullets.append([self.W / 2 + math.cos(a) * 34, self.H - 40 - math.sin(a) * 34,
+                                 math.cos(a) * 9, -math.sin(a) * 9])
+            self.cool = 6
+            self.score = max(0, self.score - 1)
+        if random.random() < 0.018 + min(self.t, 3000) / 150000:
+            left = random.random() < 0.5
+            self.helis.append([-60 if left else self.W + 60, random.randrange(30, 120), 2.2 if left else -2.2])
+        for h in self.helis:
+            h[0] += h[2]
+            if 60 < h[0] < self.W - 60 and abs(h[0] - self.W / 2) > 50 and random.random() < 0.012:
+                self.troops.append([h[0], h[1] + 20, False])
+        self.helis = [h for h in self.helis if -80 < h[0] < self.W + 80]
+        for tr in self.troops:
+            tr[1] += 1.0 if tr[2] is False else 2.5
+        ground = self.H - 20
+        for tr in list(self.troops):
+            if tr[1] >= ground:
+                self.troops.remove(tr)
+                self.landed.append(tr[0])
+        for b in self.bullets:
+            b[0] += b[2]
+            b[1] += b[3]
+        self.bullets = [b for b in self.bullets if 0 < b[0] < self.W and b[1] > 0]
+        for b in list(self.bullets):
+            for h in list(self.helis):
+                if abs(b[0] - h[0]) < 30 and abs(b[1] - h[1]) < 14:
+                    self.helis.remove(h)
+                    self.score += 10
+                    b[1] = -99
+            for tr in list(self.troops):
+                if abs(b[0] - tr[0]) < 14 and tr[1] - 26 < b[1] < tr[1] + 6:
+                    if b[1] < tr[1] - 10 and tr[2] is False:   # hit the parachute: they fall fast
+                        tr[2] = True
+                        self.score += 3
+                    else:
+                        self.troops.remove(tr)
+                        self.score += 5
+                    b[1] = -99
+        self.bullets = [b for b in self.bullets if b[1] > 0]
+        if len(self.landed) >= 4:
+            self.over = True
+
+    def draw(self):
+        import math
+        cv, W, H = self.cv, self.W, self.H
+        cv.create_rectangle(0, H - 20, W, H, fill="#2e6b2e", width=0)
+        cv.create_rectangle(W / 2 - 30, H - 40, W / 2 + 30, H - 20, fill="#7f8c8d", width=0)
+        a = math.radians(self.angle)
+        cv.create_line(W / 2, H - 40, W / 2 + math.cos(a) * 34, H - 40 - math.sin(a) * 34, fill="#ecf0f1", width=7)
+        cv.create_oval(W / 2 - 12, H - 52, W / 2 + 12, H - 28, fill="#bdc3c7", width=0)
+        for h in self.helis:
+            x, y, v = h
+            cv.create_oval(x - 24, y - 9, x + 18, y + 9, fill="#e67e22", width=0)
+            cv.create_line(x + (18 if v < 0 else -24), y, x + (34 if v < 0 else -40), y - 4, fill="#e67e22", width=4)
+            blade = 30 if (self.t // 2) % 2 else 18
+            cv.create_line(x - blade, y - 13, x + blade, y - 13, fill="#ecf0f1", width=2)
+        for x, y, falling in self.troops:
+            if not falling:
+                cv.create_arc(x - 13, y - 30, x + 13, y - 6, start=0, extent=180, fill="#ecf0f1", outline="")
+                cv.create_line(x - 12, y - 18, x, y - 4, fill="#bdc3c7")
+                cv.create_line(x + 12, y - 18, x, y - 4, fill="#bdc3c7")
+            cv.create_rectangle(x - 3, y - 6, x + 3, y + 4, fill="#3498db", width=0)
+        for x in self.landed:
+            cv.create_rectangle(x - 3, H - 30, x + 3, H - 20, fill="#3498db", width=0)
+        for b in self.bullets:
+            cv.create_oval(b[0] - 2, b[1] - 2, b[0] + 2, b[1] + 2, fill="#f1c40f", width=0)
+
+
+GAMES = (("snake", "🐍", "Snake", "Eat the apples and grow. Don't hit the walls or your tail.", SnakeGame),
+         ("hopper", "🐸", "Road Hopper", "Hop the frog across the busy road and the river to the top.", HopperGame),
+         ("para", "🪂", "Para Defense", "Turn the gun and shoot helicopters and paratroopers before 4 land.", ParaGame))
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -2421,7 +3266,7 @@ class App(tk.Tk):
         self._ai_models_seen = None
 
         self.status_var = tk.StringVar(
-            value="F1–F6 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
+            value="F1–F9 tabs · Ctrl+P who's connected · Ctrl+M clean memory · Ctrl+B Bluetooth rescue · "
                   "Ctrl+H hotspot · Ctrl+U update · Ctrl+Q quit")
 
         self._build_header()
@@ -2436,7 +3281,9 @@ class App(tk.Tk):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         tabs = [("  Overview  ", self._build_overview), ("  Processes  ", self._build_processes),
-                ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites)]
+                ("  Network  ", self._build_network), ("  Tools  ", self._build_tools), ("  AI  ", self._build_ai), ("  Web servers  ", self._build_sites),
+                ("  Time  ", self._build_time), ("  Apps  ", self._build_apps),
+                ("  Pi settings  ", self._build_settings)]
         for title, builder in tabs:
             f = ttk.Frame(self.nb)
             self.nb.add(f, text=title)
@@ -2777,6 +3624,15 @@ class App(tk.Tk):
             fill="x", padx=10, pady=(6, 0))
         note(b, "Rescue restarts Bluetooth and reconnects your paired mouse/keyboard. "
                 "Lost your mouse? Ctrl+Alt+B opens pairing from anywhere, keyboard only.")
+        wrow = tk.Frame(b, bg=C["panel"])
+        wrow.pack(fill="x", padx=10, pady=(0, 2))
+        self.wifi_bi_switch = ToggleSwitch(wrow, "Built-in Wi-Fi", True, command=self.act_wifi_builtin)
+        self.wifi_bi_switch.pack(side="left")
+        self.wifi_bi_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(wrow, text="keep off after restart", variable=self.wifi_bi_keep).pack(side="right")
+        self._wifi_bi_busy = 0.0
+        note(b, "Wi-Fi and Bluetooth share one radio. Switch the built-in Wi-Fi off if your Bluetooth mouse, "
+                "keyboard or headphones stutter. A USB Wi-Fi adapter keeps working.")
         if IS_PI5:   # NVMe SSD at full speed (PCIe Gen 3); compact, so the row keeps its height
             n = panel(col)
             n.pack(fill="both", expand=True, pady=(6, 0))
@@ -3250,7 +4106,7 @@ class App(tk.Tk):
 
     # ---------- keys
     def _bind_keys(self):
-        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6")):
+        for i, key in enumerate(("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9")):
             self.bind_all(f"<{key}>", lambda e, i=i: self.nb.select(i))
             self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, i=i: self.nb.select(i))
         self.bind_all("<Control-m>", lambda e: self._not_typing(e) and self.act_clean_memory())
@@ -3296,6 +4152,618 @@ class App(tk.Tk):
         elif self._on_tab_idx() == 5:
             self._load_sites()
             self.site_tree.focus_set()
+
+    # ---------- Time
+    def _build_time(self, f):
+        grid = tk.Frame(f, bg=C["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=8)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="time")
+        self._time_data, self._time_busy, self._time_last = {}, False, 0.0
+
+        def box(title, r, c, **kw):
+            lf = panel(grid)
+            lf.grid(row=r, column=c, sticky="nsew", padx=(0, 6) if c < 2 else 0, pady=(0, 6), **kw)
+            heading(lf, title).pack(fill="x", padx=10, pady=(8, 4))
+            return lf
+
+        def note(parent, text, **kw):
+            lab = tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left",
+                           wraplength=330, anchor="w")
+            lab.pack(fill="x", padx=10, pady=kw.get("pady", (2, 6)))
+            return lab
+
+        # --- now
+        now = box("Now", 0, 0)
+        self.tm_big = tk.Label(now, text="--:--", bg=C["panel"], fg=C["fg"], font=(FAM, 30, "bold"), anchor="w")
+        self.tm_big.pack(fill="x", padx=10)
+        self.tm_date = tk.Label(now, text="", bg=C["panel"], fg=C["fg"], font=(FAM, 12), anchor="w")
+        self.tm_date.pack(fill="x", padx=10, pady=(0, 6))
+        kv = tk.Frame(now, bg=C["panel"])
+        kv.pack(fill="x")
+        self.tm_v = {}
+        for r, k in enumerate(("Time zone", "Internet time", "In sync", "Time server", "Automatic check",
+                               "Real-time clock", "Up since")):
+            self.tm_v[k] = kv_row(kv, r, k)
+            self.tm_v[k].config(wraplength=230, justify="left")
+        ttk.Button(now, text="🕒  Sync with the internet now", style="Accent.TButton",
+                   command=self.act_clock_fix).pack(fill="x", padx=10, pady=(8, 4))
+        note(now, "The Pi has no clock battery, so the Task Manager checks the time at start-up and every 15 "
+                  "minutes, and before every update or install.")
+
+        # --- time zone
+        tz = box("Time zone", 1, 0)
+        self.tz_var = tk.StringVar()
+        self.tz_box = ttk.Combobox(tz, textvariable=self.tz_var, height=20)
+        self.tz_box.pack(fill="x", padx=10)
+        self.tz_box.bind("<KeyRelease>", self._tz_filter)
+        self.tz_box.bind("<Return>", lambda e: self.act_tz_set())
+        qrow = tk.Frame(tz, bg=C["panel"])
+        qrow.pack(fill="x", padx=10, pady=(6, 0))
+        for z, label in (("America/Detroit", "Detroit"), ("America/New_York", "New York"),
+                         ("America/Chicago", "Chicago"), ("UTC", "UTC")):
+            self.link_label(qrow, label, lambda z=z: (self.tz_var.set(z), self.act_tz_set())).pack(side="left", padx=(0, 10))
+        ttk.Button(tz, text="Set time zone", command=self.act_tz_set).pack(fill="x", padx=10, pady=(8, 4))
+        note(tz, "Type part of a name (like Detroit or Tokyo) to narrow the list.")
+
+        # --- setting the time
+        st = box("Set the time", 0, 1)
+        self.tm_auto_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(st, text="Set the time automatically from the internet", variable=self.tm_auto_var,
+                        command=self.act_time_auto).pack(anchor="w", padx=10)
+        mrow = tk.Frame(st, bg=C["panel"])
+        mrow.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Label(mrow, text="Date", bg=C["panel"], fg=C["dim"], font=FONT_S).grid(row=0, column=0, sticky="w")
+        tk.Label(mrow, text="Time (24-hour)", bg=C["panel"], fg=C["dim"], font=FONT_S).grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.tm_date_e = ttk.Entry(mrow, width=12)
+        self.tm_date_e.grid(row=1, column=0, sticky="w")
+        self.tm_time_e = ttk.Entry(mrow, width=10)
+        self.tm_time_e.grid(row=1, column=1, sticky="w", padx=(8, 0))
+        ttk.Button(mrow, text="Now", width=5, command=self._tm_fill_now).grid(row=1, column=2, padx=(8, 0))
+        self.tm_set_btn = ttk.Button(st, text="Set this date and time", command=self.act_time_set)
+        self.tm_set_btn.pack(fill="x", padx=10, pady=(8, 4))
+        note(st, "Setting it by hand switches internet time off (or it would put the time straight back). "
+                 "Tick the box above to go back to internet time.")
+        self._tm_fill_now()
+
+        srv = box("Time servers", 1, 1)
+        self.ntp_var = tk.StringVar()
+        ttk.Entry(srv, textvariable=self.ntp_var).pack(fill="x", padx=10)
+        brow = tk.Frame(srv, bg=C["panel"])
+        brow.pack(fill="x", padx=10, pady=(6, 4))
+        ttk.Button(brow, text="Use these servers", command=self.act_ntp_set).pack(side="left", fill="x", expand=True)
+        ttk.Button(brow, text="Normal servers", command=lambda: self.act_ntp_set(default=True)).pack(side="left", padx=(6, 0))
+        note(srv, "Leave empty for the normal internet time servers. On a work network that blocks them, enter your "
+                  "work's time server (ask IT), e.g. time.mycompany.com. Several: separate with spaces.")
+
+        if IS_PI5 or os.path.exists("/sys/class/rtc/rtc0"):
+            rtc = box("Real-time clock (Pi 5 / 500)", 2, 1)
+            self.rtc_lbl = tk.Label(rtc, text="—", bg=C["panel"], fg=C["fg"], font=FONT, anchor="w")
+            self.rtc_lbl.pack(fill="x", padx=10)
+            ttk.Button(rtc, text="Save the Pi's time to the real-time clock", command=self.act_rtc_save).pack(
+                fill="x", padx=10, pady=(6, 4))
+            self.rtc_charge_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(rtc, text="Charge the clock battery", variable=self.rtc_charge_var,
+                            command=self.act_rtc_charge).pack(anchor="w", padx=10)
+            note(rtc, "The real-time clock keeps time while the Pi is off only with a battery on the BAT connector. "
+                      "Only tick charging for a RECHARGEABLE cell (ML-2020 / ML-2032), never a normal coin battery.")
+        else:
+            self.rtc_lbl = None
+
+        # --- taskbar clock
+        tb = box("Taskbar clock", 0, 2, rowspan=3)
+        self.tb_prev = tk.Label(tb, text="", bg=C["bg"], fg=C["fg"], font=(FAM, 14, "bold"), anchor="center",
+                                padx=8, pady=6)
+        self.tb_prev.pack(fill="x", padx=10, pady=(0, 2))
+        self.tb_hover_prev = tk.Label(tb, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="center")
+        self.tb_hover_prev.pack(fill="x", padx=10, pady=(0, 6))
+        self.tb_fmt = tk.StringVar(value="%-I:%M %p")
+        for label, fmt in CLOCK_PRESETS:
+            ttk.Radiobutton(tb, text=label, value=fmt, variable=self.tb_fmt, command=self._tb_preview).pack(
+                anchor="w", padx=10)
+        tk.Label(tb, text="Your own layout:", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(anchor="w", padx=10, pady=(6, 0))
+        e = ttk.Entry(tb, textvariable=self.tb_fmt)
+        e.pack(fill="x", padx=10)
+        e.bind("<KeyRelease>", lambda ev: self._tb_preview())
+        tk.Label(tb, text="When you hover over the clock:", bg=C["panel"], fg=C["dim"], font=FONT_S).pack(
+            anchor="w", padx=10, pady=(6, 0))
+        self.tb_hover = tk.StringVar(value="%A %x")
+        hb = ttk.Combobox(tb, textvariable=self.tb_hover, values=[f for _, f in HOVER_PRESETS])
+        hb.pack(fill="x", padx=10)
+        hb.bind("<KeyRelease>", lambda ev: self._tb_preview())
+        hb.bind("<<ComboboxSelected>>", lambda ev: self._tb_preview())
+        self.tb_bold = tk.BooleanVar(value=False)
+        self.tb_bold_cb = ttk.Checkbutton(tb, text="Bold", variable=self.tb_bold)
+        self.tb_bold_cb.pack(anchor="w", padx=10, pady=(4, 0))
+        row = tk.Frame(tb, bg=C["panel"])
+        row.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Button(row, text="Apply to the taskbar", style="Accent.TButton", command=self.act_tb_apply).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Default", command=self.act_tb_default).pack(side="left", padx=(6, 0))
+        self.tb_note = note(tb, "")
+        note(tb, "Codes: %-I hour (12) · %H hour (24) · %M minute · %S second · %p AM/PM · %a / %A weekday · "
+                 "%b / %B month · %-d day · %m month no. · %Y year · %Z time zone. Anything else is shown as typed.")
+        self._tb_loaded = False
+
+    def _tm_fill_now(self):
+        self.tm_date_e.delete(0, "end")
+        self.tm_date_e.insert(0, time.strftime("%Y-%m-%d"))
+        self.tm_time_e.delete(0, "end")
+        self.tm_time_e.insert(0, time.strftime("%H:%M:%S"))
+
+    def _tz_filter(self, e=None):
+        if e is not None and e.keysym in ("Return", "Up", "Down", "Escape"):
+            return
+        zones = self._time_data.get("zones") or []
+        q = self.tz_var.get().strip().lower().replace(" ", "_")
+        self.tz_box["values"] = [z for z in zones if q in z.lower()][:400] if q else zones
+
+    def _tb_preview(self):
+        self.tb_prev.config(text=strftime_safe(self.tb_fmt.get()) or " ")
+        hv = self.tb_hover.get()
+        self.tb_hover_prev.config(text=f"Hover: {strftime_safe(hv)}" if hv else "")
+
+    def _tb_load(self):
+        """Show what the taskbar clock is set to now."""
+        kind, tf, hf, bold, keys, note_txt = taskbar_clock_read()
+        if tf:
+            self.tb_fmt.set(tf)
+        if hf:
+            self.tb_hover.set(hf)
+        if bold is not None:
+            self.tb_bold.set(bold)
+        if "bold" not in keys:
+            self.tb_bold_cb.pack_forget()
+        self.tb_note.config(text=note_txt, fg=C["dim"] if keys else C["amber"])
+        self._tb_preview()
+
+    def _update_time(self, sd):
+        if self._on_tab_idx() != 6:
+            return
+        if not self._tb_loaded:
+            self._tb_loaded = True
+            self._tb_load()
+        t = time.time()
+        self.tm_big.config(text=time.strftime("%-I:%M:%S %p"))
+        self.tm_date.config(text=time.strftime("%A, %B %-d, %Y"))
+        self.tb_prev.config(text=strftime_safe(self.tb_fmt.get()) or " ")
+        if not self._time_busy and t - self._time_last > 5:
+            self._time_busy = True
+
+            def work():
+                try:
+                    d = time_status()
+                except Exception as ex:  # noqa
+                    d = {"error": str(ex)}
+                self.after(0, lambda: self._time_shown(d))
+            threading.Thread(target=work, daemon=True).start()
+
+    def _time_shown(self, d):
+        first = not self._time_data
+        self._time_busy, self._time_last, self._time_data = False, time.time(), d
+        zone = d.get("Timezone", "?")
+        self.tm_v["Time zone"].config(text=f"{zone}  ({time.strftime('%Z, UTC%z')})")
+        ntp = d.get("NTP") == "yes"
+        self.tm_v["Internet time"].config(text="On" if ntp else "Off (set by hand)", fg=C["green"] if ntp else C["amber"])
+        sync = d.get("NTPSynchronized") == "yes"
+        self.tm_v["In sync"].config(text="Yes ✔" if sync else ("Not yet" if ntp else "—"),
+                                    fg=C["green"] if sync else C["amber"] if ntp else C["dim"])
+        self.tm_v["Time server"].config(text=d.get("server") or ("—" if not ntp else "none reached (web check used)"))
+        self.tm_v["Automatic check"].config(text="Every 15 min ✔" if d.get("auto_check") else "Off",
+                                            fg=C["green"] if d.get("auto_check") else C["dim"])
+        self.tm_v["Real-time clock"].config(text=d.get("rtc") or "none on this Pi")
+        self.tm_v["Up since"].config(text=time.strftime("%b %-d, %-I:%M %p", time.localtime(psutil.boot_time())))
+        if self.rtc_lbl is not None:
+            self.rtc_lbl.config(text=f"Real-time clock: {d.get('rtc') or '—'}")
+            self.rtc_charge_var.set(bool(d.get("rtc_charge")))
+        self.tm_auto_var.set(ntp)
+        state = "disabled" if ntp else "normal"
+        for w in (self.tm_date_e, self.tm_time_e, self.tm_set_btn):
+            w.config(state=state)
+        if first:
+            if zone and zone != "?":
+                self.tz_var.set(zone)
+            self.tz_box["values"] = d.get("zones") or []
+            self.ntp_var.set(d.get("ntp_custom", ""))
+
+    def _time_refresh_soon(self):
+        self._time_last = 0.0
+
+    def act_tz_set(self):
+        z = self.tz_var.get().strip()
+        if z not in (self._time_data.get("zones") or [z]):
+            messagebox.showwarning(APP_NAME, f"“{z}” isn't a time zone. Pick one from the list.", parent=self)
+            return
+        self.run_action(f"Time zone → {z}", lambda: run_helper("time-tz", z), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_time_auto(self):
+        on = self.tm_auto_var.get()
+        if not on and not messagebox.askyesno(APP_NAME, "Switch internet time off?\n\nThe clock keeps running, but it "
+                                                        "won't be corrected any more. Downloads and updates fail if "
+                                                        "it drifts far off.", parent=self):
+            self.tm_auto_var.set(True)
+            return
+        self.run_action("Internet time " + ("on" if on else "off"),
+                        lambda: run_helper("time-auto", "on" if on else "off", timeout=60),
+                        on_done=lambda rc: self._time_refresh_soon())
+
+    def act_time_set(self):
+        when = f"{self.tm_date_e.get().strip()} {self.tm_time_e.get().strip()}"
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}(:\d{2})?", when):
+            messagebox.showwarning(APP_NAME, "Enter the date as YYYY-MM-DD and the time as HH:MM or HH:MM:SS "
+                                             "(24-hour, e.g. 15:30).", parent=self)
+            return
+        self.run_action(f"Set the clock to {when}", lambda: run_helper("time-set", when),
+                        confirm=f"Set the Pi's clock to {when}?\n\nInternet time is switched off so it doesn't put "
+                                "the time straight back.", on_done=lambda rc: self._time_refresh_soon())
+
+    def act_ntp_set(self, default=False):
+        servers = "default" if default else (self.ntp_var.get().strip() or "default")
+        if default:
+            self.ntp_var.set("")
+        self.run_action("Time servers → " + ("normal" if servers == "default" else servers),
+                        lambda: run_helper("time-ntp", servers), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_rtc_save(self):
+        self.run_action("Save the time to the real-time clock", lambda: run_helper("rtc-save"),
+                        on_done=lambda rc: self._time_refresh_soon())
+
+    def act_rtc_charge(self):
+        on = self.rtc_charge_var.get()
+        if on and not messagebox.askyesno(APP_NAME, "Only for a RECHARGEABLE clock battery (ML-2020 or ML-2032).\n\n"
+                                                    "Charging a normal (non-rechargeable) coin battery can make it "
+                                                    "leak or swell. Is your battery rechargeable?", parent=self):
+            self.rtc_charge_var.set(False)
+            return
+        self.run_action("Clock battery charging " + ("on" if on else "off"),
+                        lambda: run_helper("rtc-charge", "on" if on else "off"), on_done=lambda rc: self._time_refresh_soon())
+
+    def act_tb_apply(self):
+        fmt, hv = self.tb_fmt.get().strip(), self.tb_hover.get().strip()
+        if not fmt:
+            messagebox.showwarning(APP_NAME, "Pick a layout or type one first.", parent=self)
+            return
+        bold = self.tb_bold.get() if self.tb_bold_cb.winfo_ismapped() else None
+        try:
+            ok, msg = taskbar_clock_write(fmt, hv or None, bold)
+        except OSError as ex:
+            ok, msg = False, f"Couldn't save the taskbar settings: {ex}"
+        self.log(("🕒 " if ok else "✖ ") + msg + (f"  ({strftime_safe(fmt)})" if ok else ""), ok=ok)
+        self.tb_note.config(text=msg + (" It updates within a few seconds." if ok else ""),
+                            fg=C["green"] if ok else C["amber"])
+
+    def act_tb_default(self):
+        self.tb_fmt.set("%R")
+        self.tb_hover.set("%A %x")
+        self.tb_bold.set(False)
+        self._tb_preview()
+        self.act_tb_apply()
+
+    # ---------- Apps
+    def _build_apps(self, f):
+        outer = tk.Frame(f, bg=C["bg"])
+        outer.pack(fill="both", expand=True, padx=6, pady=6)
+        cv = tk.Canvas(outer, bg=C["bg"], highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        inner = tk.Frame(cv, bg=C["bg"])
+        win = cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfig(win, width=e.width))
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for w in (cv, inner):
+            w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
+            w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
+            w.bind("<MouseWheel>", lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self._apps_canvas = cv
+        self.app_cards = {}
+
+        def section(title, sub):
+            tk.Label(inner, text=title, bg=C["bg"], fg=C["accent"], font=(FAM, 13, "bold"), anchor="w").pack(
+                fill="x", padx=4, pady=(8, 0))
+            tk.Label(inner, text=sub, bg=C["bg"], fg=C["dim"], font=FONT_S, anchor="w", justify="left").pack(
+                fill="x", padx=4, pady=(0, 4))
+            g = tk.Frame(inner, bg=C["bg"])
+            g.pack(fill="x")
+            for c in range(3):
+                g.columnconfigure(c, weight=1, uniform="apps")
+            return g
+
+        def card(g, i, icon, name, desc):
+            p = panel(g)
+            p.grid(row=i // 3, column=i % 3, sticky="nsew", padx=(0, 6) if i % 3 < 2 else 0, pady=(0, 6))
+            top = tk.Frame(p, bg=C["panel"])
+            top.pack(fill="x", padx=10, pady=(8, 0))
+            tk.Label(top, text=icon, bg=C["panel"], fg=C["fg"], font=(FAM, 20)).pack(side="left")
+            tk.Label(top, text=name, bg=C["panel"], fg=C["fg"], font=(FAM, 11, "bold"), anchor="w").pack(
+                side="left", padx=8)
+            st = tk.Label(top, text="", bg=C["panel"], fg=C["dim"], font=FONT_S)
+            st.pack(side="right")
+            tk.Label(p, text=desc, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=300,
+                     anchor="w").pack(fill="x", padx=10, pady=(2, 4))
+            row = tk.Frame(p, bg=C["panel"])
+            row.pack(fill="x", padx=10, pady=(0, 8))
+            for w in (p, top, row):
+                w.bind("<Button-4>", lambda e: cv.yview_scroll(-3, "units"))
+                w.bind("<Button-5>", lambda e: cv.yview_scroll(3, "units"))
+            return st, row
+
+        g = section("Your apps", "From your GitHub. Install downloads the app into the Apps folder in your home "
+                                 "folder and runs its own installer in a window; press it again to update.")
+        for i, (aid, icon, name, desc, repo, cmd, opener) in enumerate(MY_APPS):
+            st, row = card(g, i, icon, name, desc)
+            btn = ttk.Button(row, text="⬇ Install", style="Accent.TButton",
+                             command=lambda a=(name, repo, cmd): self.act_app_install(*a))
+            btn.pack(side="left")
+            if opener:
+                ttk.Button(row, text="Open", command=lambda o=opener: self.act_app_open(o)).pack(side="left", padx=6)
+            self.link_label(row, "GitHub", lambda r=repo: webbrowser.open(f"{GH}/{r}")).pack(side="right")
+            self.app_cards[aid] = (st, btn, repo, opener if opener and not opener.startswith(("http", "python3")) else None)
+
+        g = section("Everyday apps", "From Raspberry Pi OS. Installs with apt in a window (it may ask for your password).")
+        for i, (aid, icon, name, desc, pkg, prog) in enumerate(APT_APPS):
+            st, row = card(g, i, icon, name, desc)
+            btn = ttk.Button(row, text="⬇ Install", style="Accent.TButton",
+                             command=lambda a=(name, pkg, prog): self.act_apt_install(*a))
+            btn.pack(side="left")
+            ttk.Button(row, text="Open", command=lambda pr=prog: self.act_app_open(pr)).pack(side="left", padx=6)
+            self.app_cards[aid] = (st, btn, None, prog)
+
+        g = section("Games", "Built in, nothing to download. Keyboard only.")
+        for i, (gid, icon, name, desc, cls) in enumerate(GAMES):
+            st, row = card(g, i, icon, name, desc)
+            ttk.Button(row, text="▶ Play", style="Accent.TButton",
+                       command=lambda k=cls: self.act_game(k)).pack(side="left")
+        self._apps_refreshed = 0.0
+
+    def _update_apps(self, sd=None):
+        if self._on_tab_idx() != 7 or time.time() - self._apps_refreshed < 5:
+            return
+        self._apps_refreshed = time.time()
+        for aid, (st, btn, repo, prog) in self.app_cards.items():
+            have = app_installed(aid, repo, prog)
+            st.config(text="✔ installed" if have else "", fg=C["green"])
+            if repo:
+                btn.config(text="⟳ Update" if have else "⬇ Install")
+            else:
+                btn.config(text="✔ Installed" if have else "⬇ Install", state="disabled" if have else "normal")
+
+    def act_app_install(self, name, repo, cmd):
+        have = os.path.isdir(os.path.join(APPS_DIR, repo))
+        if not messagebox.askyesno(APP_NAME, f"{'Update' if have else 'Install'} {name} from GitHub?\n\n"
+                                             f"It's downloaded into {APPS_DIR}/{repo} and its own installer runs "
+                                             "in a terminal window, where you can follow it (and type your password "
+                                             "if it asks).", parent=self):
+            return
+        if not open_terminal(f"Install {name}", repo_install_script(name, repo, cmd)):
+            messagebox.showwarning(APP_NAME, "Couldn't open a terminal window (no lxterminal, foot or xterm found).",
+                                   parent=self)
+            return
+        self.log(f"⬇ {'Updating' if have else 'Installing'} {name} (see its window)")
+        self._apps_refreshed = 0.0
+
+    def act_apt_install(self, name, pkg, prog):
+        if not messagebox.askyesno(APP_NAME, f"Install {name} from Raspberry Pi OS?\n\nIt opens a terminal window "
+                                             "and runs apt. It can take a few minutes.", parent=self):
+            return
+        if open_terminal(f"Install {name}", apt_install_script(name, pkg)):
+            self.log(f"⬇ Installing {name} (see its window)")
+        else:
+            messagebox.showwarning(APP_NAME, "Couldn't open a terminal window.", parent=self)
+
+    def act_app_open(self, what):
+        if what.startswith("http"):
+            webbrowser.open(what)
+            return
+        cmd = os.path.expanduser(what)
+        prog = shlex.split(cmd)[0]
+        if not shutil.which(prog):
+            messagebox.showinfo(APP_NAME, "It isn't installed yet (or it's in the menu under another name). "
+                                          "Press Install first.", parent=self)
+            return
+        try:
+            subprocess.Popen(shlex.split(cmd), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            messagebox.showwarning(APP_NAME, f"Couldn't start it: {e}", parent=self)
+
+    def act_game(self, cls):
+        cls(self)
+
+    # ---------- Pi settings
+    def _build_settings(self, f):
+        grid = tk.Frame(f, bg=C["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=8)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="set")
+        self._scr, self._set_loaded = [], False
+
+        def box(title, r, c, **kw):
+            lf = panel(grid)
+            lf.grid(row=r, column=c, sticky="nsew", padx=(0, 6) if c < 2 else 0, pady=(0, 6), **kw)
+            heading(lf, title).pack(fill="x", padx=10, pady=(8, 4))
+            return lf
+
+        def note(parent, text):
+            tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                     anchor="w").pack(fill="x", padx=10, pady=(2, 6))
+
+        def label(parent, text):
+            tk.Label(parent, text=text, bg=C["panel"], fg=C["dim"], font=FONT_S, anchor="w").pack(fill="x", padx=10)
+
+        d = box("Screen", 0, 0, rowspan=2)
+        label(d, "Screen")
+        self.scr_out = ttk.Combobox(d, state="readonly")
+        self.scr_out.pack(fill="x", padx=10, pady=(0, 6))
+        self.scr_out.bind("<<ComboboxSelected>>", lambda e: self._scr_show())
+        label(d, "Resolution and refresh rate (Hz)")
+        self.scr_mode = ttk.Combobox(d, state="readonly", height=20)
+        self.scr_mode.pack(fill="x", padx=10, pady=(0, 6))
+        label(d, "Rotation")
+        self.scr_rot = ttk.Combobox(d, state="readonly", values=("Normal", "90° (right)", "180° (upside down)", "270° (left)"))
+        self.scr_rot.pack(fill="x", padx=10, pady=(0, 6))
+        label(d, "Size of everything (scale)")
+        self.scr_scale = ttk.Combobox(d, state="readonly", values=("100%", "125%", "150%", "175%", "200%"))
+        self.scr_scale.pack(fill="x", padx=10, pady=(0, 6))
+        self.scr_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(d, text="Keep after restart", variable=self.scr_keep).pack(anchor="w", padx=10)
+        ttk.Button(d, text="Apply", style="Accent.TButton", command=self.act_screen_apply).pack(fill="x", padx=10, pady=(8, 4))
+        self.scr_note = tk.Label(d, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                                 anchor="w")
+        self.scr_note.pack(fill="x", padx=10)
+        note(d, "After a change you have 15 seconds to press Keep, or it goes back by itself — so a setting your "
+                "screen can't show never leaves you with a black screen.")
+        if shutil.which("raindrop"):
+            ttk.Button(d, text="Open Screen Configuration (several screens)",
+                       command=lambda: subprocess.Popen(["raindrop"], start_new_session=True)).pack(fill="x", padx=10, pady=(0, 8))
+
+        a = box("Appearance", 0, 1)
+        arow = tk.Frame(a, bg=C["panel"])
+        arow.pack(fill="x", padx=10, pady=(2, 4))
+        self.dark_switch = ToggleSwitch(arow, "Dark mode", False, command=self.act_dark_mode)
+        self.dark_switch.pack(side="left")
+        self.dark_note = tk.Label(a, text="", bg=C["panel"], fg=C["dim"], font=FONT_S, justify="left", wraplength=330,
+                                  anchor="w")
+        self.dark_note.pack(fill="x", padx=10)
+        note(a, "Switches the desktop's apps and windows between Raspberry Pi's dark (PiXnoir) and light (PiXflat) look.")
+        for prog, text in (("pipanel", "Appearance Settings (wallpaper, taskbar, fonts)"),
+                           ("rpcc", "Control Centre"), ("rc_gui", "Raspberry Pi Configuration")):
+            if shutil.which(prog):
+                ttk.Button(a, text=f"Open {text}", command=lambda p=prog: subprocess.Popen([p], start_new_session=True)).pack(
+                    fill="x", padx=10, pady=(0, 6))
+
+        s = box("Screen saver & remote login", 1, 1)
+        srow = tk.Frame(s, bg=C["panel"])
+        srow.pack(fill="x", padx=10, pady=(2, 4))
+        self.blank_switch = ToggleSwitch(srow, "Screen blanking", False, command=self.act_blank)
+        self.blank_switch.pack(side="left")
+        note(s, "Turns the screen off after about 10 minutes with nothing happening. Switch it off for a dashboard "
+                "or a screen that should always show something. Applies after a restart.")
+        srow2 = tk.Frame(s, bg=C["panel"])
+        srow2.pack(fill="x", padx=10, pady=(2, 4))
+        self.ssh_switch = ToggleSwitch(srow2, "SSH (log in from another computer)", False, command=self.act_ssh)
+        self.ssh_switch.pack(side="left")
+        note(s, "SSH lets you log in to the Pi from a PC's terminal. VNC (the whole desktop) is on the Tools tab.")
+
+        i = box("This Pi", 0, 2, rowspan=2)
+        self.set_info = {}
+        kv = tk.Frame(i, bg=C["panel"])
+        kv.pack(fill="x")
+        for r, k in enumerate(("Model", "System", "Desktop", "Computer name", "Screen", "Theme")):
+            self.set_info[k] = kv_row(kv, r, k)
+            self.set_info[k].config(wraplength=230, justify="left")
+        note(i, "More settings (keyboard, mouse, printers, sound) are in Control Centre or Raspberry Pi Configuration.")
+
+    def _update_settings(self, sd=None):
+        if self._on_tab_idx() != 8 or self._set_loaded:
+            return
+        self._set_loaded = True
+        self._settings_load()
+
+    def _settings_load(self):
+        def work():
+            data = dict(screens=screens(), blank=run_helper("screen-blank", "status", timeout=10)[1].strip(),
+                        ssh=run_helper("ssh-set", "status", timeout=10)[1].strip(), dark=dark_mode_on(),
+                        themes=pi_themes())
+            self.after(0, lambda: self._settings_shown(data))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _settings_shown(self, d):
+        self._scr = d["screens"]
+        self.scr_out["values"] = [f"{x['name']}  {x['desc']}".strip() for x in self._scr]
+        if self._scr:
+            self.scr_out.current(0)
+            self._scr_show()
+        else:
+            self.scr_note.config(text="Couldn't read the screens (wlr-randr isn't available on this desktop). "
+                                      "Use Screen Configuration instead.", fg=C["amber"])
+        self.blank_switch.set(d["blank"] == "on")
+        self.ssh_switch.set(d["ssh"] == "on")
+        self.dark_switch.set(d["dark"])
+        dark, light = d["themes"]
+        self.dark_note.config(text="" if dark and light else "Raspberry Pi's dark/light themes weren't both found.",
+                              fg=C["amber"])
+        model = read_file("/proc/device-tree/model").strip("\x00\n ") or "?"
+        osn = next((l.split("=", 1)[1].strip('"') for l in read_file("/etc/os-release").splitlines()
+                    if l.startswith("PRETTY_NAME=")), "?")
+        desk = os.environ.get("XDG_CURRENT_DESKTOP") or ("Wayland" if os.environ.get("WAYLAND_DISPLAY") else "X11")
+        cur = self._scr[0] if self._scr else None
+        cm = next((m for m in cur["modes"] if m[4]), None) if cur else None
+        self.set_info["Model"].config(text=model)
+        self.set_info["System"].config(text=osn)
+        self.set_info["Desktop"].config(text=desk)
+        self.set_info["Computer name"].config(text=os.uname().nodename)
+        self.set_info["Screen"].config(text=f"{cur['name']}: {mode_label(*cm[:3])}" if cm else "—")
+        self.set_info["Theme"].config(text="Dark" if d["dark"] else "Light")
+
+    def _scr_cur(self):
+        i = self.scr_out.current()
+        return self._scr[i] if 0 <= i < len(self._scr) else None
+
+    def _scr_show(self):
+        s = self._scr_cur()
+        if not s:
+            return
+        modes = sorted(s["modes"], key=lambda m: (-m[0] * m[1], -m[2]))
+        s["sorted"] = modes
+        self.scr_mode["values"] = [mode_label(*m[:3]) + ("  (best)" if m[3] else "") + ("  ← now" if m[4] else "")
+                                   for m in modes]
+        cur = next((i for i, m in enumerate(modes) if m[4]), 0)
+        if modes:
+            self.scr_mode.current(cur)
+        rot = {"normal": 0, "90": 1, "180": 2, "270": 3}.get(s["transform"], 0)
+        self.scr_rot.current(rot)
+        sc = min(range(5), key=lambda i: abs((1 + i * 0.25) - s["scale"]))
+        self.scr_scale.current(sc)
+        self.scr_keep.set(screen_kept(s["name"]))
+        self.scr_note.config(text=f"Now: {mode_label(*modes[cur][:3])}" if modes else "", fg=C["dim"])
+
+    def act_screen_apply(self):
+        s = self._scr_cur()
+        if not s or not s.get("sorted"):
+            return
+        old_mode = next((m for m in s["sorted"] if m[4]), None)
+        old = (old_mode[:3] if old_mode else None, s["transform"], s["scale"])
+        mode = s["sorted"][self.scr_mode.current()][:3]
+        transform = ("normal", "90", "180", "270")[self.scr_rot.current()]
+        scale = 1 + self.scr_scale.current() * 0.25
+        rc, out = run(screen_args(s["name"], mode, transform, scale), 10)
+        if rc != 0:
+            self.scr_note.config(text=f"The screen didn't accept that: {out.strip()[:160]}", fg=C["red"])
+            return
+        keep = self.scr_keep.get()
+
+        def revert():
+            run(screen_args(s["name"], old[0], old[1], old[2]), 10)
+            self.scr_note.config(text="Went back to the old setting.", fg=C["amber"])
+            self._set_loaded = False
+            self._settings_load()
+
+        def kept():
+            try:
+                screen_keep(s["name"], mode, transform, scale, keep)
+            except OSError as e:
+                self.scr_note.config(text=f"Couldn't save it for next time: {e}", fg=C["amber"])
+            self.log(f"🖥 Screen {s['name']}: {mode_label(*mode)}, rotation {transform}, scale {scale:g}"
+                     + (" (kept after restart)" if keep else ""))
+            self._set_loaded = False
+            self._settings_load()
+        ConfirmCountdown(self, "Keep these screen settings?", 15, kept, revert)
+
+    def act_dark_mode(self, on):
+        ok, msg = set_dark_mode(on)
+        self.dark_note.config(text=msg, fg=C["green"] if ok else C["amber"])
+        if not ok:
+            self.dark_switch.set(not on)
+        self.log(("🌙 " if on else "☀ ") + msg, ok=ok)
+
+    def act_blank(self, on):
+        self.run_action("Screen blanking " + ("on" if on else "off"),
+                        lambda: run_helper("screen-blank", "on" if on else "off", timeout=30))
+
+    def act_ssh(self, on):
+        self.run_action("SSH " + ("on" if on else "off"), lambda: run_helper("ssh-set", "on" if on else "off", timeout=30))
 
     # ---------- Web servers
     def _build_sites(self, f):
@@ -3487,6 +4955,26 @@ class App(tk.Tk):
             msg += (f"\n\nThis disconnects Wi-Fi from “{on['ssid']}”. If you're remoted in over that Wi-Fi, "
                     f"join {AP_SSID} and connect to {AP_IP} instead.")
         self.run_action("Start hotspot", lambda: run_helper("ap-up"), confirm=msg)
+
+    def act_wifi_builtin(self, on):
+        self._wifi_bi_busy = time.time()
+        keep = self.wifi_bi_keep.get()
+        if not on:
+            sd = self.slow.get()
+            msg = ("Switch off the built-in Wi-Fi?\n\nBluetooth gets the radio to itself. The Pi loses any Wi-Fi "
+                   "network it's on through the built-in Wi-Fi")
+            if sd.get("ap_on"):
+                msg += ", and the hotspot stops if it's using the built-in Wi-Fi"
+            msg += (". Ethernet and USB Wi-Fi adapters keep working." +
+                    ("\n\nIt stays off after restarts until you switch it back on." if keep else ""))
+            if not messagebox.askyesno(APP_NAME, msg, parent=self):
+                self.wifi_bi_switch.set(True)
+                return
+            args = ("wifi-builtin", "off") + (("keep",) if keep else ())
+        else:
+            args = ("wifi-builtin", "on")
+        self.run_action("Built-in Wi-Fi " + ("ON" if on else "OFF" + (" (kept off)" if keep else "")),
+                        lambda: run_helper(*args), on_done=lambda rc: setattr(self, "_wifi_bi_busy", 0.0))
 
     def act_restart_hotspot(self):
         self.run_action("Restart hotspot", lambda: run_helper("ap-restart", timeout=60),
@@ -4099,7 +5587,8 @@ class App(tk.Tk):
         self.hdr_people.config(text=f"👥 {n} on hotspot" if sd.get("ap_on") else "👥 hotspot off",
                                fg=C["green"] if n else C["fg"])
         for fn in (self._update_overview, self._update_network, self._update_tools, self._update_header,
-                   self._update_ai):
+                   self._update_ai, self._update_time, self._update_apps,
+                   self._update_settings):
             try:
                 fn(sd)
             except Exception as e:  # noqa
@@ -4288,6 +5777,10 @@ class App(tk.Tk):
             self.client_tree.item(c["mac"], values=(c.get("ip") or "…", c["mac"], c.get("name") or "—"))
 
     def _update_tools(self, sd):
+        if time.time() - self._wifi_bi_busy > 6:
+            found, off, kept = builtin_wifi_state()
+            self.wifi_bi_switch.set(not off)
+            self.wifi_bi_keep.set(kept)
         if sd.get("ap_on"):
             self.t_ap.set(C["green"], f"Hotspot ON · {len(sd.get('clients', []))} connected")
             self.ap_btn.config(text="⏹  Stop hotspot   (Ctrl+H)")

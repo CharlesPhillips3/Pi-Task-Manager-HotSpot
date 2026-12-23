@@ -12,7 +12,7 @@ rm -f /etc/systemd/system/rpi500-web.service /usr/local/bin/rpi500-web
 rm -f "$USER_HOME/.config/rpi500-taskmgr/web-password.json"
 rm -f /etc/NetworkManager/dispatcher.d/90-rpi500-led /etc/rpi500-taskmgr.conf
 systemctl disable --now rpi500-clock.timer 2>/dev/null
-rm -f /etc/systemd/system/rpi500-clock.timer /etc/systemd/system/rpi500-clock.service
+rm -f /etc/systemd/system/rpi500-clock.timer /etc/systemd/system/rpi500-clock.service /etc/systemd/system/rpi500-clock.timer.manual
 systemctl disable --now rpi500-cpumode.service 2>/dev/null
 rm -f /etc/systemd/system/rpi500-cpumode.service
 systemctl disable --now rpi500-nvme-check.service 2>/dev/null   # only there while an NVMe full-speed test is pending
