@@ -3410,7 +3410,7 @@ class BlockDrop(GameWindow):
 
 class BricksGame(GameWindow):
     """Bricks: keep the ball bouncing with the paddle and break every brick."""
-    TITLE, HELP, TICK = "Bricks", "← → / A D move the paddle · Space launches the ball", 16
+    TITLE, HELP, TICK = "Bricks", "Mouse or ← → / A D move the paddle · click or Space launches the ball", 16
     W, H = 600, 460
 
     def reset(self):
@@ -3421,6 +3421,13 @@ class BricksGame(GameWindow):
     def _wall(self):
         cols = ("#e74c3c", "#e67e22", "#f1c40f", "#2ecc71", "#3498db", "#9b59b6")
         self.bricks = [[20 + c * 56, 50 + r * 22, cols[r]] for r in range(6) for c in range(10)]
+
+    def __init__(self, app):
+        self.mx = None
+        super().__init__(app)
+        self.cv.bind("<Motion>", lambda e: setattr(self, "mx", e.x))   # the paddle follows the mouse
+        self.cv.bind("<Button-1>", lambda e: self.key("space"))      # click launches the ball
+        self.cv.config(cursor="none")
 
     def _serve(self):
         self.pw, self.px = 90, self.W / 2 - 45
@@ -3436,10 +3443,14 @@ class BricksGame(GameWindow):
 
     def step(self):
         move = 8
+        if "Left" in self.keys or "Right" in self.keys:
+            self.mx = None   # the keys take over until the mouse moves again
         if "Left" in self.keys:
             self.px = max(0, self.px - move)
         if "Right" in self.keys:
             self.px = min(self.W - self.pw, self.px + move)
+        if self.mx is not None:
+            self.px = min(self.W - self.pw, max(0, self.mx - self.pw / 2))
         if self.stuck:
             self.bx, self.by = self.px + self.pw / 2, self.H - 46
             return
@@ -3487,82 +3498,213 @@ class BricksGame(GameWindow):
 
 
 class BanditGame(GameWindow):
-    """Lucky Bandit: a one-armed bandit slot machine played with pretend coins (no real money)."""
-    TITLE, HELP, TICK = "Lucky Bandit", "Space spins · ↑ ↓ / W S change the bet", 40
-    W, H = 520, 380
-    SYMS = (("🍒", 5), ("🍋", 10), ("🔔", 15), ("⭐", 25), ("💎", 50), ("7", 100))   # three in a row pays bet × this
-    WEIGHTS = (30, 25, 18, 12, 8, 4)
+    """Lucky Bandit: a one-armed bandit slot machine played with pretend coins (no real money).
+    Pull the lever down with the mouse (or press Space) to spin."""
+    TITLE, HELP, TICK = "Lucky Bandit", "Pull the lever with the mouse, or Space · ↑ ↓ / W S or the − + buttons change the bet", 30
+    W, H = 600, 420
+    # (symbol, pays bet × this for three in a row, how often it comes up)
+    # Like a real one: only cherries pay without three in a row. Works out to about 96% paid back, a win 1 spin in 3.
+    SYMS = (("cherry", 30, 10), ("lemon", 10, 26), ("bell", 15, 22), ("bar", 20, 18), ("star", 40, 12),
+            ("diamond", 80, 8), ("seven", 200, 4))
+    BOX = (40, 70, 470, 290)          # the reel window
+    LEVER_X, LEVER_TOP, LEVER_BOT = 530, 80, 260
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.cv.bind("<Button-1>", self._press)
+        self.cv.bind("<B1-Motion>", self._drag)
+        self.cv.bind("<ButtonRelease-1>", self._release)
 
     def reset(self):
         import random
         self.rnd = random
-        self.coins, self.bet, self.spin, self.msg = 100, 1, 0, "Press Space to spin"
-        self.reels = [0, 1, 2]
+        pool = [i for i, (_, _, w) in enumerate(self.SYMS) for _ in range(w)]
+        self.strips = []
+        for _ in range(3):   # each reel is a long strip of symbols in its own shuffled order
+            s = pool[:]
+            random.shuffle(s)
+            self.strips.append(s)
+        self.pos = [random.randrange(len(s)) for s in self.strips]   # which strip position is on the line
+        self.anim = None
+        self.coins, self.bet, self.msg, self.win = 100, 1, "Pull the lever!", 0
+        self.knob, self.grab, self.spring = self.LEVER_TOP, False, False
         self.score = self.coins
 
-    def _pick(self):
-        return self.rnd.choices(range(len(self.SYMS)), weights=self.WEIGHTS)[0]
+    # --- the lever
+    def _press(self, e):
+        if self.over:
+            return
+        if abs(e.x - self.LEVER_X) < 26 and abs(e.y - self.knob) < 26:
+            self.grab = True              # got hold of the knob
+        elif 340 <= e.y <= 372 and 60 <= e.x <= 100:
+            self.key("Down")              # − button
+        elif 340 <= e.y <= 372 and 140 <= e.x <= 180:
+            self.key("Up")                # + button
 
+    def _drag(self, e):
+        if self.grab:
+            self.knob = min(self.LEVER_BOT, max(self.LEVER_TOP, e.y))
+
+    def _release(self, e):
+        if not self.grab:
+            return
+        self.grab = False
+        if self.knob >= self.LEVER_TOP + 0.7 * (self.LEVER_BOT - self.LEVER_TOP):
+            self._spin()
+        self.spring = True
+
+    # --- playing
     def key(self, k):
         if self.over:
             return
-        if k == "Up" and not self.spin:
+        if self.anim:
+            return
+        if k == "Up":
             self.bet = min(10, self.bet + 1, max(1, self.coins))
-        elif k == "Down" and not self.spin:
+        elif k == "Down":
             self.bet = max(1, self.bet - 1)
-        elif k == "space" and not self.spin:
-            if self.coins < self.bet:
-                self.bet = max(1, self.coins)
-            if self.coins <= 0:
-                return
-            self.coins -= self.bet
-            self.spin, self.final = 24, [self._pick() for _ in range(3)]
-            self.msg = "…"
+        elif k == "space":
+            self.knob = self.LEVER_BOT   # the arm goes down by itself
+            self.spring = True
+            self._spin()
+
+    def _spin(self):
+        if self.anim or self.coins <= 0:
+            return
+        self.bet = min(self.bet, self.coins)
+        self.coins -= self.bet
+        self.win, self.msg = 0, ""
+        final = [self.rnd.choices(range(len(self.SYMS)), weights=[w for _, _, w in self.SYMS])[0] for _ in range(3)]
+        self.anim = []
+        for i in range(3):
+            n = len(self.strips[i])
+            # land the strip so the chosen symbol is on the line, after a few full turns; later reels spin longer
+            spots = [j for j, s in enumerate(self.strips[i]) if s == final[i]]
+            stop = self.rnd.choice(spots)
+            ahead = (stop - int(self.pos[i])) % n
+            dist = n * (2 + i) + ahead
+            self.anim.append([self.pos[i], dist, 0, 40 + 18 * i])   # start, distance, frame, frames
+        self.final = final
 
     def extra(self):
         return f"    Coins {self.coins}    Bet {self.bet}"
 
     def step(self):
-        if not self.spin:
+        if self.spring and not self.grab:   # the arm springs back up
+            self.knob = max(self.LEVER_TOP, self.knob - 18)
+            if self.knob == self.LEVER_TOP:
+                self.spring = False
+        if not self.anim:
             return
-        self.spin -= 1
-        for i in range(3):   # reels stop one after the other
-            if self.spin > (2 - i) * 6:
-                self.reels[i] = self.rnd.randrange(len(self.SYMS))
-            else:
-                self.reels[i] = self.final[i]
-        if self.spin == 0:
-            a, b, c = self.reels
-            if a == b == c:
-                win = self.bet * self.SYMS[a][1]
-                self.msg = f"JACKPOT! Three {self.SYMS[a][0]}  +{win}"
-            elif a == b or b == c or a == c:
-                win = self.bet * 2
-                self.msg = f"A pair: +{win}"
-            elif self.SYMS[a][0] == "🍒" or self.SYMS[b][0] == "🍒" or self.SYMS[c][0] == "🍒":
-                win = self.bet
-                self.msg = f"A cherry gives your coin back: +{win}"
-            else:
-                win = 0
-                self.msg = "No luck, try again"
-            self.coins += win
-            self.score = max(self.score, self.coins)
-            if self.coins <= 0:
-                self.over = True
+        done = True
+        for i, a in enumerate(self.anim):
+            start, dist, f, frames = a
+            if f < frames:
+                a[2] = f + 1
+                t = a[2] / frames
+                self.pos[i] = (start + dist * (1 - (1 - t) ** 3)) % len(self.strips[i])   # fast, then slows down
+                done = done and a[2] >= frames
+        if done:
+            self.pos = [round(p) % len(s) for p, s in zip(self.pos, self.strips)]
+            self.anim = None
+            self._pay()
+
+    def _pay(self):
+        a, b, c = self.final
+        if a == b == c:
+            self.win = self.bet * self.SYMS[a][1]
+            self.msg = f"JACKPOT!  Three {self.SYMS[a][0].upper()}S  +{self.win}" if a == 6 else \
+                f"Three {self.SYMS[a][0]}s!  +{self.win}"
+        elif self.final.count(0) == 2:
+            self.win, self.msg = self.bet * 4, f"Two cherries!  +{self.bet * 4}"
+        elif 0 in self.final:
+            self.win, self.msg = self.bet, f"A cherry gives your bet back  +{self.bet}"
+        else:
+            self.msg = "No luck — pull again"
+        self.coins += self.win
+        self.score = max(self.score, self.coins)
+        if self.coins <= 0:
+            self.over = True
+
+    # --- drawing
+    def sym(self, kind, x, y, s=34):
+        cv = self.cv
+        if kind == "cherry":
+            cv.create_line(x - 10, y + 4, x + 2, y - s * 0.55, fill="#2e7d32", width=3)
+            cv.create_line(x + 12, y + 6, x + 2, y - s * 0.55, fill="#2e7d32", width=3)
+            cv.create_oval(x - 22, y - 2, x - 2, y + 18, fill="#d32f2f", outline="#7f0000", width=2)
+            cv.create_oval(x + 2, y, x + 22, y + 20, fill="#e53935", outline="#7f0000", width=2)
+        elif kind == "lemon":
+            cv.create_oval(x - s * 0.7, y - s * 0.45, x + s * 0.7, y + s * 0.45, fill="#fdd835", outline="#f9a825", width=2)
+        elif kind == "bell":
+            cv.create_polygon(x - 6, y - 22, x + 6, y - 22, x + 14, y - 6, x + 18, y + 12, x - 18, y + 12, x - 14, y - 6,
+                              fill="#ffb300", outline="#e65100", width=2, smooth=True)
+            cv.create_rectangle(x - 22, y + 10, x + 22, y + 16, fill="#ffa000", outline="#e65100")
+            cv.create_oval(x - 5, y + 14, x + 5, y + 24, fill="#6d4c41", width=0)
+        elif kind == "bar":
+            cv.create_rectangle(x - 30, y - 14, x + 30, y + 14, fill="#212121", outline="#9e9e9e", width=2)
+            cv.create_text(x, y, text="BAR", fill="#ffffff", font=(FAM, 15, "bold"))
+        elif kind == "star":
+            import math
+            pts = []
+            for k in range(10):
+                r = 26 if k % 2 == 0 else 11
+                ang = -math.pi / 2 + k * math.pi / 5
+                pts += [x + r * math.cos(ang), y + r * math.sin(ang)]
+            cv.create_polygon(pts, fill="#ffeb3b", outline="#f57f17", width=2)
+        elif kind == "diamond":
+            cv.create_polygon(x, y - 26, x + 22, y - 4, x, y + 26, x - 22, y - 4, fill="#4dd0e1", outline="#006064", width=2)
+            cv.create_line(x - 22, y - 4, x + 22, y - 4, fill="#006064")
+        else:   # seven
+            cv.create_text(x + 2, y + 2, text="7", fill="#5d0000", font=(FAM, 40, "bold"))
+            cv.create_text(x, y, text="7", fill="#e53935", font=(FAM, 40, "bold"))
 
     def draw(self):
-        cv, W = self.cv, self.W
-        cv.create_rectangle(60, 60, W - 60, 230, fill="#2c3e50", outline="#f1c40f", width=4)
-        for i, r in enumerate(self.reels):
-            x = 60 + 20 + i * ((W - 160) / 3) + 10
-            cv.create_rectangle(x, 80, x + (W - 160) / 3 - 20, 210, fill="#fdfefe", width=0)
-            sym = self.SYMS[r][0]
-            cv.create_text(x + ((W - 160) / 3 - 20) / 2, 145, text=sym, font=(FAM, 44, "bold"),
-                           fill="#c0392b" if sym == "7" else "#2c3e50")
-        cv.create_text(W / 2, 260, text=self.msg, fill="#f1c40f", font=(FAM, 14, "bold"))
-        pays = "   ".join(f"{s}{s}{s} ×{m}" for s, m in self.SYMS)
-        cv.create_text(W / 2, 300, text=pays, fill="#bbbbbb", font=FONT_S)
-        cv.create_text(W / 2, 322, text="Any pair ×2 · one 🍒 gives the bet back · pretend coins only", fill="#888888",
+        cv, (x0, y0, x1, y1) = self.cv, self.BOX
+        cv.create_rectangle(x0, y0, x1, y1, fill="#fafafa", width=0)
+        rw, row_h = (x1 - x0) / 3, (y1 - y0) / 3
+        for i in range(3):
+            n = len(self.strips[i])
+            p = self.pos[i]
+            base, frac = int(p), p - int(p)
+            cx = x0 + rw * i + rw / 2
+            for k in range(-2, 3):   # symbols above and below the line, moving down as the reel turns
+                y = y0 + row_h * 1.5 + (k - frac) * row_h
+                if y0 - row_h / 2 < y < y1 + row_h / 2:
+                    self.sym(self.SYMS[self.strips[i][(base + k) % n]][0], cx, y)
+        # the canvas can't clip, so cover whatever spilled out of the reel window, then draw the machine over it
+        cv.create_rectangle(0, y0 - row_h, self.LEVER_X - 30, y0 - 46, fill="#0b1020", width=0)
+        cv.create_rectangle(0, y1 + 24, self.LEVER_X - 30, y1 + row_h, fill="#0b1020", width=0)
+        cv.create_rectangle(x0 - 16, y0 - 46, x1 + 16, y0, fill="#8e1b1b", width=0)
+        cv.create_rectangle(x0 - 16, y1, x1 + 16, y1 + 24, fill="#8e1b1b", width=0)
+        cv.create_rectangle(x0 - 16, y0, x0, y1, fill="#8e1b1b", width=0)
+        cv.create_rectangle(x1, y0, x1 + 16, y1, fill="#8e1b1b", width=0)
+        cv.create_rectangle(x0 - 16, y0 - 46, x1 + 16, y1 + 24, outline="#ffd54f", width=4)
+        cv.create_rectangle(x0, y0, x1, y1, outline="#333333", width=2)
+        for i in (1, 2):
+            cv.create_line(x0 + rw * i, y0, x0 + rw * i, y1, fill="#9e9e9e", width=2)
+        cv.create_text((x0 + x1) / 2, y0 - 24, text="★  LUCKY BANDIT  ★", fill="#ffd54f", font=(FAM, 16, "bold"))
+        cv.create_line(x0, y0 + row_h * 1.5, x1, y0 + row_h * 1.5, fill="#e53935", width=2, dash=(6, 4))   # the pay line
+        # the lever
+        lx = self.LEVER_X
+        cv.create_rectangle(lx - 8, self.LEVER_TOP - 10, lx + 8, self.LEVER_BOT + 10, fill="#424242", outline="#212121")
+        cv.create_rectangle(lx - 22, 160, lx - 6, 200, fill="#757575", width=0)
+        cv.create_line(lx - 6, 180, lx, self.knob, fill="#bdbdbd", width=8)
+        cv.create_oval(lx - 18, self.knob - 18, lx + 18, self.knob + 18, fill="#e53935", outline="#7f0000", width=3)
+        if not self.anim and self.knob == self.LEVER_TOP and not self.over:
+            cv.create_text(lx, self.LEVER_BOT + 34, text="pull ↓", fill="#bbbbbb", font=FONT_S)
+        # message, bet buttons and the pay table
+        cv.create_text(self.W / 2 - 30, 328, text=self.msg, fill="#ffd54f" if self.win else "#ffffff",
+                       font=(FAM, 14, "bold"))
+        for bx, label in ((80, "−"), (160, "+")):
+            cv.create_rectangle(bx - 20, 340, bx + 20, 372, fill="#37474f", outline="#90a4ae")
+            cv.create_text(bx, 356, text=label, fill="#ffffff", font=(FAM, 16, "bold"))
+        cv.create_text(120, 356, text=str(self.bet), fill="#ffffff", font=(FAM, 14, "bold"))
+        cv.create_text(120, 386, text="bet", fill="#bbbbbb", font=FONT_S)
+        cv.create_text(385, 352, text="3 in a row pays bet ×  seven 200 · diamond 80 · star 40",
+                       fill="#bbbbbb", font=FONT_S)
+        cv.create_text(385, 370, text="cherry 30 · BAR 20 · bell 15 · lemon 10", fill="#bbbbbb", font=FONT_S)
+        cv.create_text(385, 388, text="2 cherries ×4 · 1 cherry: bet back · pretend coins only", fill="#888888",
                        font=FONT_S)
 
 
@@ -4059,7 +4201,7 @@ GAMES = (("snake", "🐍", "Snake", "Eat the apples and grow. Don't hit the wall
          ("bricks", "🏓", "Bricks", "Bounce the ball off your paddle and break the whole wall.", BricksGame),
          ("checkers", "⛀", "Checkers", "Play the computer. Jumps are compulsory, reach the end to crown a king.", CheckersGame),
          ("chess", "♞", "Chess", "Play the computer: castling, en passant, checkmate — the full rules.", ChessGame),
-         ("bandit", "🎰", "Lucky Bandit", "One-armed bandit slot machine, with pretend coins (no real money).", BanditGame))
+         ("bandit", "🎰", "Lucky Bandit", "Pull the lever! A slot machine with pretend coins (no real money).", BanditGame))
 
 class App(tk.Tk):
     def __init__(self):
